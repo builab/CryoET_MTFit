@@ -15,14 +15,43 @@ import pandas as pd
 import starfile
 from pathlib import Path
 
-_RE = re.compile(r'^(.*_\d+)_\d+(?:\.\d+)?Apx$', re.IGNORECASE)
+_PIXEL_RE = re.compile(r'_\d+(?:\.\d+)?Apx$', re.IGNORECASE)
+
+_SUFFIX_RE = re.compile(
+    r'_(?:particles|fitted|cleaned|connected|predicted|processed|twisted|sorted)$',
+    re.IGNORECASE
+)
 
 def sanitize_name(name: str) -> str:
-    """Return sanitized name or original name if it doesn't match the pattern."""
-    m = _RE.match(name)
-    if m:
-        return f"{m.group(1)}"
-    return name
+    """
+    Remove pixel-size tokens (e.g. _14.00Apx) from a name.
+    Returns the original name if none are present.
+      Position_2_14.00Apx            -> Position_2
+      Position_2_1_8.48Apx           -> Position_2_1
+      Position_2_14.00Apx_particles  -> Position_2_particles
+      Position_A_14.00Apx            -> Position_A
+      Position_2                     -> Position_2
+    """
+    return _PIXEL_RE.sub('', name) or name
+
+def stem_to_tomo_name(stem: str) -> str:
+    """
+    Derive a clean TomoName from a filename stem.
+    Strips pixel-size tokens, then known pipeline suffixes (_particles, _fitted,
+    _cleaned, _connected, _predicted, _processed, _twisted, _sorted) repeatedly
+    until none remain.
+    e.g. CCDC147C_001_particles_processed -> CCDC147C_001
+         Position_2_14.00Apx_particles    -> Position_2
+         Position_2_1_8.48Apx_particles   -> Position_2_1
+         Position_2_particles             -> Position_2
+    """
+    name = sanitize_name(stem)
+    while True:
+        stripped = _SUFFIX_RE.sub('', name)
+        if stripped == name:
+            break
+        name = stripped
+    return name or stem
 
 def validate_dataframe(df: pd.DataFrame, required_columns: list = None) -> None:
     """

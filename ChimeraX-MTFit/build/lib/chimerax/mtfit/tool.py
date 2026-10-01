@@ -13,6 +13,7 @@ from chimerax.core.commands import run
 from chimerax.core.models import ADD_MODELS, REMOVE_MODELS
 from chimerax.core.selection import SELECTION_CHANGED
 
+
 _BUNDLE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 _OUTPUT_SUFFIX = {
@@ -102,6 +103,50 @@ def _extract_stats(star_path):
     except Exception:
         pass
     return stats
+    
+# Debug for rlnTomoName problem with ArtiaX, strip rlnTomoName when save, let MT handle
+from chimerax.artiax.particle.ParticleList import ParticleList
+
+TOMO_KEY = "rlnTomoName"
+def _save_particle_list_without_tomoname(model, save_path, key=TOMO_KEY, clean_markers=True):
+    """Strip `key` (default rlnTomoName) from a ParticleList's data model and save it.
+
+    Note: this modifies the live model. The column stays removed until the
+    STAR file is reloaded.
+    """
+    if not isinstance(model, ParticleList):
+        raise TypeError(f"Expected a ParticleList, got {type(model)}")
+
+    # starfile/pathlib needs a plain str or path, not a set, list, etc.
+    save_path = os.fspath(save_path)
+
+    d = model.data
+
+    # 1. Remove the column from the data model
+    d._data_keys.pop(key, None)
+    for _id, p in list(d) + list(d._orig_particles.items()):
+        p._data_keys.pop(key, None)
+        p._data.pop(key, None)
+        p._alias.pop(key, None)
+
+    # 2. Make the RELION writer skip the tomo-name handling
+    #    (RELIONParticleData has these attributes; other formats may not)
+    if hasattr(d, "name_prefix"):
+        d.name_prefix = None
+    if hasattr(d, "name_leading_zeros"):
+        d.name_leading_zeros = None
+
+    # 3. Optional: drop the attribute from the marker atoms
+    if clean_markers:
+        for m in model.markers.atoms:
+            try:
+                delattr(m, key)
+            except Exception:
+                pass
+
+    # 4. Save
+    d.write_file(save_path)
+    return save_path 
 
 
 class MTFitTool(ToolInstance):
@@ -261,17 +306,6 @@ class MTFitTool(ToolInstance):
         batch_form = QFormLayout(batch_group)
         batch_form.setContentsMargins(8, 8, 8, 8)
 
-        # Output folder
-        out_row = QHBoxLayout()
-        self._output_folder_edit = QLineEdit()
-        self._output_folder_edit.setPlaceholderText("Where to save processed files (batch)")
-        browse_out_btn = QPushButton("Browse…")
-        browse_out_btn.setFixedWidth(65)
-        browse_out_btn.clicked.connect(self._browse_output_folder)
-        out_row.addWidget(self._output_folder_edit)
-        out_row.addWidget(browse_out_btn)
-        batch_form.addRow("Output folder:", out_row)
-
         # Batch input folder
         folder_row = QHBoxLayout()
         self._batch_folder_edit = QLineEdit()
@@ -296,6 +330,17 @@ class MTFitTool(ToolInstance):
         json_row.addWidget(load_json_btn)
         json_row.addWidget(save_json_btn)
         batch_form.addRow("Params JSON:", json_row)
+
+        # Output folder
+        out_row = QHBoxLayout()
+        self._output_folder_edit = QLineEdit()
+        self._output_folder_edit.setPlaceholderText("Where to save processed files (batch)")
+        browse_out_btn = QPushButton("Browse…")
+        browse_out_btn.setFixedWidth(65)
+        browse_out_btn.clicked.connect(self._browse_output_folder)
+        out_row.addWidget(self._output_folder_edit)
+        out_row.addWidget(browse_out_btn)
+        batch_form.addRow("Output folder:", out_row)
 
         main_layout.addWidget(batch_group)
 
@@ -1163,15 +1208,23 @@ class MTFitTool(ToolInstance):
         model_id = self._results[row].get("model_id")
         model = next((m for m in self.session.models
                       if '#' + '.'.join(str(i) for i in m.id) == model_id), None) if model_id else None
-        if model is not None:
-            run(self.session, f'save "{save_path}" partlist {model_id}')
-        elif os.path.exists(output_path):
-            import shutil
-            shutil.copy2(output_path, save_path)
-        else:
-            self.session.logger.warning("MTFit: output file not found — open it first.")
-            return
-        self.session.logger.info(f"MTFit: saved to {save_path}")
+
+        # Debug for rlnTomoName problem with ArtiaX
+        try:
+            out = _save_particle_list_without_tomoname(model, save_path)
+            self.session.logger.info(f"MTFIT: Saved {out} without rlnTomoName")
+        except Exception as e:
+            self.session.logger.error(f"Save failed: {e}")
+            
+        #if model is not None:
+        #    run(self.session, f'save "{save_path}" partlist {model_id}') 
+        #elif os.path.exists(output_path):
+        #    import shutil
+        #    shutil.copy2(output_path, save_path)
+        #else:
+        #    self.session.logger.warning("MTFit: output file not found — open it first.")
+        #    return
+        #self.session.logger.info(f"MTFit: saved to {save_path}")
 
     def _clear_results(self):
         for r in self._results:
@@ -1217,10 +1270,11 @@ class MTFitTool(ToolInstance):
             self.session.logger.info(
                 f"MTFit: combined {len(checked_paths)} files → {out_path}"
             )
-            opened = run(self.session, f'open "{out_path}" format star')
-            model = self._first_model(opened)
-            if model is not None:
-                self._extra_model_ids.append('#' + '.'.join(str(i) for i in model.id))
+            # Debug for rlnTomoName problem with ArtiaX
+            #opened = run(self.session, f'open "{out_path}" format star')
+            #model = self._first_model(opened)
+            #if model is not None:
+            #    self._extra_model_ids.append('#' + '.'.join(str(i) for i in model.id))
         except Exception as e:
             self.session.logger.error(f"MTFit: combine failed: {e}")
 
