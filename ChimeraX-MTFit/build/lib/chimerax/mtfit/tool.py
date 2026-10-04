@@ -245,7 +245,7 @@ class MTFitTool(ToolInstance):
         cc_tab = QWidget()
         cc_form = QFormLayout(cc_tab)
         cc_form.setContentsMargins(8, 8, 8, 8)
-        self._clean_dist_thres  = self._float_spin(1.0,   500.0,   50.0,  1)
+        self._clean_dist_thres  = self._float_spin(1.0,   500.0,   250.0,  1)
         self._max_curvature     = self._float_spin(0.0,   180.0,    0.0,  1)
         self._max_curvature.setToolTip(
             "Max bend angle between consecutive segments (degrees).\n"
