@@ -27,6 +27,8 @@ DEFAULT_MAPPING_RADIUS = 100.0  # Angstroms
 DEFAULT_MAX_NEIGHBORS = 8
 DEFAULT_SNAP_MAX_DELTA = 20.0  # degrees
 DEFAULT_MIN_FILAMENT_POINTS = 5
+DEFAULT_LINE_DISTANCE_ELIMINATE_PERCENT = 20.0
+
 
 def normalize_angle(angle: float) -> float:
     """Normalize angle to range [-180, 180]."""
@@ -80,72 +82,40 @@ def filter_by_lcc(
     keep_percentage: float = DEFAULT_LCC_KEEP_PERCENT
 ) -> pd.DataFrame:
     """
-    Filter template particles by Local Cross-Correlation scores.
-    
-    For each tube in the input, identifies template particles within the
-    neighborhood and retains only those with highest LCC scores.
-    
-    Algorithm:
-    1. For each tube ID in input data
-    2. Find all template particles within neighbor_radius of any input particle
-    3. Sort template particles by LCC score (descending)
-    4. Keep top keep_percentage of those particles
-    
-    Args:
-        df_input: Input DataFrame with coordinates and tube IDs.
-        df_template: Template DataFrame with coordinates, tube IDs, and LCC scores.
-        angpix: Pixel size in Angstroms for coordinate conversion.
-        neighbor_radius: Search radius in Angstroms.
-        keep_percentage: Percentage of top LCC particles to retain (0-100).
-    
-    Returns:
-        Filtered template DataFrame with only high-LCC particles.
-    
-    Raises:
-        ValueError: If required columns are missing or parameters invalid.
+    Filter template particles by LCC, remove local distance outliers along curved tubes 
+    using a sliding window, and fit smooth angle curves safely in circular space.
     """
-    # Validate inputs
     validate_dataframe(df_input, COORD_COLUMNS + ['rlnHelicalTubeID'])
     validate_dataframe(df_template, COORD_COLUMNS)
     
     has_lcc = 'rlnLCCmax' in df_template.columns
-    	
     if not 0 < keep_percentage <= 100:
-        raise ValueError(
-            f"keep_percentage must be in (0, 100], got {keep_percentage}"
-        )
+        raise ValueError(f"keep_percentage must be in (0, 100], got {keep_percentage}")
     
-    # Convert radius to pixel units
     radius_px = neighbor_radius / angpix
     
     print(f"\n{'='*60}")
-    print("LCC FILTERING")
+    print("LCC & LOCAL DISTANCE FILTERING + CIRCULAR ANGLE FITTING")
     print(f"{'='*60}")
     print(f"  Radius: {neighbor_radius:.1f} Å ({radius_px:.2f} px)")
     if has_lcc:
         print(f"  Keeping top {keep_percentage}% by LCC score")
-    else:
-        print(f"  ⚠ No rlnLCCmax column - keeping all neighbors")
-            
-    # Build spatial index for template particles
+    
     template_coords = df_template[COORD_COLUMNS].to_numpy(dtype=float)
     kdtree = cKDTree(template_coords)
     
-    # Process each tube
     tube_ids = df_input['rlnHelicalTubeID'].unique()
     print(f"  Processing {len(tube_ids)} tubes...")
     
-    indices_to_keep = set()
-    
+    df_filtered_template = df_template.copy()
+    all_selected_indices = []
+
     for tube_id in tube_ids:
-        # Get input particles for this tube
+        # 1. Gather neighborhood points per tube
         input_tube = df_input[df_input['rlnHelicalTubeID'] == tube_id]
         input_coords = input_tube[COORD_COLUMNS].to_numpy(dtype=float)
         
-        # Find template particles within radius of any input particle
         neighbor_lists = kdtree.query_ball_point(input_coords, r=radius_px)
-        
-        # Collect unique neighbor indices
         neighbor_indices = set()
         for neighbors in neighbor_lists:
             neighbor_indices.update(neighbors)
@@ -153,30 +123,114 @@ def filter_by_lcc(
         if not neighbor_indices:
             continue
         
-        # Get neighbor particles and sort by LCC
-        neighbor_mask = np.zeros(len(df_template), dtype=bool)
-        neighbor_mask[list(neighbor_indices)] = True
-        neighbors_df = df_template[neighbor_mask]
+        tube_template_indices = list(neighbor_indices)
+        tube_template_df = df_filtered_template.loc[tube_template_indices].copy()
         
-        if 'rlnLCCmax' in df_template.columns:
-            # Keep top percentage by LCC score
-            neighbors_sorted = neighbors_df.sort_values('rlnLCCmax', ascending=False)
-            n_keep = max(1, int(np.ceil(len(neighbors_sorted) * keep_percentage / 100.0)))
-            top_particles = neighbors_sorted.iloc[:n_keep]
-        else:
-            top_particles = neighbors_df
+        # Preserve original row ordering along the filament line
+        tube_template_df = tube_template_df.sort_index()
+
+        # 2. Filter by LCC (keep top keep_percentage)
+        if has_lcc:
+            n_keep_lcc = max(1, int(np.ceil(len(tube_template_df) * keep_percentage / 100.0)))
+            tube_template_df = tube_template_df.sort_values('rlnLCCmax', ascending=False).iloc[:n_keep_lcc]
+            # Restore consecutive spatial order
+            tube_template_df = tube_template_df.sort_index()
+
+        n_pts = len(tube_template_df)
+        if n_pts == 0:
+            continue
             
-        indices_to_keep.update(top_particles.index)
+        # 3. Local distance filtering using a sliding window of 10 points
+        window_size = 10
+        if n_pts >= 5:
+            coords = tube_template_df[COORD_COLUMNS].to_numpy(dtype=float)
+            local_distances = np.zeros(n_pts, dtype=float)
+            counts = np.zeros(n_pts, dtype=float)
+            
+            # Sliding window SVD along consecutive points
+            for i in range(max(1, n_pts - window_size + 1)):
+                win_indices = slice(i, min(i + window_size, n_pts))
+                win_coords = coords[win_indices]
+                
+                if len(win_coords) < 3:
+                    continue
+                
+                centroid = win_coords.mean(axis=0)
+                centered = win_coords - centroid
+                _, _, vt = np.linalg.svd(centered, full_matrices=False)
+                line_dir = vt[0]
+                
+                # Orthogonal distance to local line fit
+                proj = centered @ line_dir
+                closest = centroid + np.outer(proj, line_dir)
+                dist = np.linalg.norm(win_coords - closest, axis=1)
+                
+                local_distances[win_indices] += dist
+                counts[win_indices] += 1
+            
+            # Average distance across overlapping windows
+            counts[counts == 0] = 1.0
+            avg_distances = local_distances / counts
+            
+            # Keep top 80% locally closest to line (drop bottom 20% farthest)
+            cutoff_count = int(np.floor(n_pts * 0.8))
+            if cutoff_count > 0:
+                inlier_mask = np.argsort(avg_distances)[:cutoff_count]
+                tube_template_df = tube_template_df.iloc[inlier_mask].sort_index()
+
+        # 4. Safe circular angle fitting (sin / cos decomposition)
+        n_fit = len(tube_template_df)
+        if n_fit >= 2:
+            s_idx = np.arange(n_fit, dtype=float)  # Parametric position along the sorted line
+            
+            for angle_col in ANGLE_COLUMNS:
+                if angle_col not in tube_template_df.columns:
+                    continue
+                
+                angles_deg = tube_template_df[angle_col].to_numpy(dtype=float)
+                angles_rad = np.radians(angles_deg)
+                
+                # Decompose into continuous Cartesian components to avoid unwrapping artifacts
+                sin_vals = np.sin(angles_rad)
+                cos_vals = np.cos(angles_rad)
+                
+                deg = 2 if n_fit >= 4 else 1
+                
+                # Fit linear vs quadratic on sin component
+                p_sin1 = np.polyfit(s_idx, sin_vals, deg=1)
+                sse_sin1 = np.sum((np.polyval(p_sin1, s_idx) - sin_vals)**2)
+                p_cos1 = np.polyfit(s_idx, cos_vals, deg=1)
+                sse_cos1 = np.sum((np.polyval(p_cos1, s_idx) - cos_vals)**2)
+                
+                if deg == 2:
+                    p_sin2 = np.polyfit(s_idx, sin_vals, deg=2)
+                    sse_sin2 = np.sum((np.polyval(p_sin2, s_idx) - sin_vals)**2)
+                    p_cos2 = np.polyfit(s_idx, cos_vals, deg=2)
+                    sse_cos2 = np.sum((np.polyval(p_cos2, s_idx) - cos_vals)**2)
+                    
+                    p_sin = p_sin2 if sse_sin2 < sse_sin1 else p_sin1
+                    p_cos = p_cos2 if sse_cos2 < sse_cos1 else p_cos1
+                else:
+                    p_sin = p_sin1
+                    p_cos = p_cos1
+                
+                # Reconstruct predicted angles with atan2
+                pred_sin = np.polyval(p_sin, s_idx)
+                pred_cos = np.polyval(p_cos, s_idx)
+                pred_angles_rad = np.arctan2(pred_sin, pred_cos)
+                pred_angles_deg = normalize_angle(np.degrees(pred_angles_rad))
+                
+                df_filtered_template.loc[tube_template_df.index, angle_col] = pred_angles_deg
+
+        all_selected_indices.extend(tube_template_df.index.tolist())
+
+    df_result = df_filtered_template.loc[list(set(all_selected_indices))].copy()
     
-    # Create filtered DataFrame
-    df_filtered = df_template.loc[list(indices_to_keep)].copy()
-    
-    reduction = 100 * (1 - len(df_filtered) / len(df_template))
-    print(f"  ✓ Filtered: {len(df_template)} → {len(df_filtered)} particles "
+    reduction = 100 * (1 - len(df_result) / len(df_template))
+    print(f"  ✓ Filtered & Predicted: {len(df_template)} → {len(df_result)} particles "
           f"({reduction:.1f}% reduction)")
     
-    return df_filtered
-
+    return df_result
 
 def map_angles_from_template(
     df_input: pd.DataFrame,
