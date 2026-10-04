@@ -66,6 +66,9 @@ v.0.9.13
  - Fix problem of no rlnMicrographName or rlnTomoName
  - Add to predict.py with option to not predict with direction (Good for singlet microtubule)
  
+v.1.0.2 ChimeraX version (not commandline)
+- Robust fitting for cilia/centriole case
+- Directionality still flipped in the case of Twist (To fix later)
 
 TODO: Add microtubule twist for predict.
 TODO: Add fitting mod based on either selected particles in ArtiaX or Add points and Fit. 
