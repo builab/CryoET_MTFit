@@ -245,7 +245,7 @@ class MTFitTool(ToolInstance):
         cc_tab = QWidget()
         cc_form = QFormLayout(cc_tab)
         cc_form.setContentsMargins(8, 8, 8, 8)
-        self._clean_dist_thres  = self._float_spin(1.0,   500.0,   50.0,  1)
+        self._clean_dist_thres  = self._float_spin(1.0,   500.0,   250.0,  1)
         self._max_curvature     = self._float_spin(0.0,   180.0,    0.0,  1)
         self._max_curvature.setToolTip(
             "Max bend angle between consecutive segments (degrees).\n"
@@ -306,17 +306,6 @@ class MTFitTool(ToolInstance):
         batch_form = QFormLayout(batch_group)
         batch_form.setContentsMargins(8, 8, 8, 8)
 
-        # Output folder
-        out_row = QHBoxLayout()
-        self._output_folder_edit = QLineEdit()
-        self._output_folder_edit.setPlaceholderText("Where to save processed files (batch)")
-        browse_out_btn = QPushButton("Browse…")
-        browse_out_btn.setFixedWidth(65)
-        browse_out_btn.clicked.connect(self._browse_output_folder)
-        out_row.addWidget(self._output_folder_edit)
-        out_row.addWidget(browse_out_btn)
-        batch_form.addRow("Output folder:", out_row)
-
         # Batch input folder
         folder_row = QHBoxLayout()
         self._batch_folder_edit = QLineEdit()
@@ -341,6 +330,17 @@ class MTFitTool(ToolInstance):
         json_row.addWidget(load_json_btn)
         json_row.addWidget(save_json_btn)
         batch_form.addRow("Params JSON:", json_row)
+
+        # Output folder
+        out_row = QHBoxLayout()
+        self._output_folder_edit = QLineEdit()
+        self._output_folder_edit.setPlaceholderText("Where to save processed files (batch)")
+        browse_out_btn = QPushButton("Browse…")
+        browse_out_btn.setFixedWidth(65)
+        browse_out_btn.clicked.connect(self._browse_output_folder)
+        out_row.addWidget(self._output_folder_edit)
+        out_row.addWidget(browse_out_btn)
+        batch_form.addRow("Output folder:", out_row)
 
         main_layout.addWidget(batch_group)
 

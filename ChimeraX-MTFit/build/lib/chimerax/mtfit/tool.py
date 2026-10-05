@@ -436,7 +436,8 @@ class MTFitTool(ToolInstance):
             ["", "File", "Status", "In ✦", "Out ✦", "Tubes", "Pts/Tube", "Mean Psi°", "Open / Save / Remove"]
         )
         hh = self._table.horizontalHeader()
-        hh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(0, QHeaderView.Fixed)
+        hh.resizeSection(0, 28)
         hh.setSectionResizeMode(1, QHeaderView.Stretch)
         for col in (2, 3, 4, 5, 6, 7, 8):
             hh.setSectionResizeMode(col, QHeaderView.ResizeToContents)
@@ -445,6 +446,17 @@ class MTFitTool(ToolInstance):
         self._table.verticalHeader().setVisible(False)
         self._table.setMinimumHeight(150)
         results_layout.addWidget(self._table)
+
+        # "Select all" checkbox living in the first column header
+        from Qt.QtWidgets import QCheckBox as _QCheckBox
+        self._header_cb = _QCheckBox(hh)
+        self._header_cb.setToolTip("Select / deselect all rows")
+        self._header_cb.clicked.connect(self._on_header_checkbox_clicked)
+        hh.sectionResized.connect(lambda *_: self._position_header_checkbox())
+        hh.geometriesChanged.connect(self._position_header_checkbox)
+        hh.sectionClicked.connect(
+            lambda sec: self._header_cb.click() if sec == 0 else None)
+        QTimer.singleShot(0, self._position_header_checkbox)
 
         self._results_group.setVisible(False)
         main_layout.addWidget(self._results_group)
@@ -1087,6 +1099,41 @@ class MTFitTool(ToolInstance):
 
     def _show_results(self):
         self._results_group.setVisible(True)
+        self._position_header_checkbox()
+
+    def _position_header_checkbox(self):
+        """Centre the select-all checkbox inside the first header section."""
+        hh = self._table.horizontalHeader()
+        cb = self._header_cb
+        w, h = cb.sizeHint().width(), cb.sizeHint().height()
+        x = hh.sectionViewportPosition(0) + (hh.sectionSize(0) - w) // 2
+        y = (hh.height() - h) // 2
+        cb.setGeometry(x, y, w, h)
+        cb.raise_()
+
+    def _row_checkboxes(self):
+        from Qt.QtWidgets import QCheckBox
+        boxes = []
+        for row in range(self._table.rowCount()):
+            w = self._table.cellWidget(row, 0)
+            cb = w.findChild(QCheckBox) if w is not None else None
+            if cb is not None:
+                boxes.append(cb)
+        return boxes
+
+    def _on_header_checkbox_clicked(self, checked):
+        for cb in self._row_checkboxes():
+            cb.blockSignals(True)
+            cb.setChecked(checked)
+            cb.blockSignals(False)
+
+    def _sync_header_checkbox(self, *_):
+        """Header box is checked only when every row box is checked."""
+        boxes = self._row_checkboxes()
+        state = bool(boxes) and all(cb.isChecked() for cb in boxes)
+        self._header_cb.blockSignals(True)
+        self._header_cb.setChecked(state)
+        self._header_cb.blockSignals(False)
 
     def _fill_row(self, i, result):
         from Qt.QtWidgets import QTableWidgetItem, QPushButton, QCheckBox, QWidget, QHBoxLayout
@@ -1114,6 +1161,7 @@ class MTFitTool(ToolInstance):
             cb_layout.setContentsMargins(4, 0, 4, 0)
             cb_layout.setAlignment(Qt.AlignCenter)
             cb = QCheckBox()
+            cb.toggled.connect(self._sync_header_checkbox)
             cb_layout.addWidget(cb)
             self._table.setCellWidget(i, 0, cb_widget)
         else:
@@ -1170,6 +1218,7 @@ class MTFitTool(ToolInstance):
             cell_layout.addWidget(save_btn)
             cell_layout.addWidget(remove_btn)
             self._table.setCellWidget(i, 8, cell)
+            self._sync_header_checkbox()
 
     def _open_row(self, row, path):
         try:
@@ -1234,6 +1283,7 @@ class MTFitTool(ToolInstance):
         self._extra_model_ids = []
         self._results = []
         self._table.setRowCount(0)
+        self._sync_header_checkbox()
         self._auto_csv_lbl.setText("")
 
     def _combine_selected(self):

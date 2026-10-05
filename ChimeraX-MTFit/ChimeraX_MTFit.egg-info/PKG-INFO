@@ -1,6 +1,6 @@
 Metadata-Version: 2.4
 Name: ChimeraX-MTFit
-Version: 1.0.2
+Version: 1.0.3
 Summary: Microtubule curve fitting for cryo-ET template matching data
 Home-page: https://github.com/builab/CryoET_MTCurveFit
 Author: Bui Lab @ McGill
