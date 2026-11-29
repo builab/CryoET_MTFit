@@ -10,7 +10,7 @@
 
   <Author>Bui Lab @ McGill</Author>
   <Email>huy.bui@mcgill.ca</Email>
-  <URL>https://github.com/builab/CryoET_MTCurveFit</URL>
+  <URL>https://github.com/builab/CryoET_MTFit</URL>
 
   <Synopsis>Microtubule curve fitting for cryo-ET template matching data</Synopsis>
   <Description>
