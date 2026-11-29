@@ -18,6 +18,7 @@ from .io import (
 from .clean import (
     clean_tubes,
     filter_short_tubes,
+    sort_tubes_by_length,
     filter_by_direction
 )
 
@@ -35,6 +36,7 @@ __all__ = [
     # Clean functions
     'clean_tubes',
     'filter_short_tubes',
+    'sort_tubes_by_length',
     'filter_by_direction',
     #Connect functions
     'connect_tubes',

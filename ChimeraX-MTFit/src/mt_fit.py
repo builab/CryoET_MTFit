@@ -31,9 +31,10 @@ from utils.sort import group_and_sort
 from utils.clean import (
     clean_tubes,
     filter_short_tubes,
+    sort_tubes_by_length,
     filter_by_direction
 )
-    
+
 from utils.io import read_star, write_star, renumber_tubes, validate_dataframe, load_coordinates, write_copick
 
 # =============================================================================
@@ -409,7 +410,10 @@ def run_connection(
             print_info(f"Final: {tubes_after} tubes, {len(df_final)} particles")
     else:
         df_final = df_connected
-    
+
+    # Always renumber tubes by length: longest tube -> rlnHelicalTubeID 1
+    df_final = sort_tubes_by_length(df_final)
+
     return df_final
 
 
