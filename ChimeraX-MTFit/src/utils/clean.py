@@ -394,8 +394,38 @@ def filter_short_tubes(
     if tubes_removed > 0:
         print(f"\nShort tube filtering (minimum {min_particles} particles):")
         print(f"  Removed {tubes_removed} tubes ({particles_removed} particles)")
-    
+
     return df_filtered
+
+
+def sort_tubes_by_length(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Renumber tubes so the longest tube (most particles) becomes
+    rlnHelicalTubeID 1, the next longest 2, and so on.
+
+    Ties keep their original relative order (by previous tube ID).
+    Rows are reordered so each tube's particles are contiguous and grouped
+    in the new ID order; the order of particles within a tube is unchanged.
+    """
+    if df.empty or 'rlnHelicalTubeID' not in df.columns:
+        return df
+
+    counts = df.groupby('rlnHelicalTubeID', sort=True).size()
+    # Stable sort: longer first, ties fall back to original tube ID order
+    ordered_ids = counts.sort_values(ascending=False, kind='mergesort').index
+    id_map = {old: new for new, old in enumerate(ordered_ids, start=1)}
+
+    df_sorted = df.copy()
+    df_sorted['rlnHelicalTubeID'] = df_sorted['rlnHelicalTubeID'].map(id_map)
+    df_sorted = (df_sorted
+                 .sort_values('rlnHelicalTubeID', kind='mergesort')
+                 .reset_index(drop=True))
+
+    sizes = counts.loc[ordered_ids].tolist()
+    preview = ", ".join(str(s) for s in sizes[:5]) + (", ..." if len(sizes) > 5 else "")
+    print(f"\nSorted {len(sizes)} tubes by length (particles per tube, longest first): {preview}")
+
+    return df_sorted
 
     
 def filter_tubes_by_psi(df: pd.DataFrame, minAngle: float, maxAngle: float) -> pd.DataFrame:
