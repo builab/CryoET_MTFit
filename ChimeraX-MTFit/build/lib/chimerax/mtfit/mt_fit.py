@@ -160,6 +160,17 @@ def add_clean_arguments(parser: argparse.ArgumentParser) -> None:
                    help='Angle for median filtering (Rot/Tilt/Psi) (default: Psi)')
                    
                    
+def add_connect_seed_order_argument(parser: argparse.ArgumentParser, *aliases: str) -> None:
+    """
+    Order of the curve Connect extends from tube ends, shared by 'connect' and the pipelines.
+
+    Separate from Fit's --poly_order_seed (cubic): a cubic through a few end points
+    swings away over a long extrapolation, so Connect uses a straight line.
+    """
+    parser.add_argument('--connect_poly_order_seed', *aliases, dest='connect_poly_order_seed',
+                        type=int, default=1, help=argparse.SUPPRESS)
+
+
 def add_connect_arguments(parser: argparse.ArgumentParser) -> None:
     """Add connection-specific arguments."""
     parser.add_argument('--dist_extrapolate', type=float, required=True,
@@ -178,7 +189,7 @@ def add_connect_arguments(parser: argparse.ArgumentParser) -> None:
                        help='Resampling step for refitting in Angstroms (default: 82.0)')
     parser.add_argument('--min_part_per_tube', type=int, default=5,
                        help='Minimum particles per tube (default: 5)')
-    parser.add_argument('--poly_order_seed', type=int, default=1, help=argparse.SUPPRESS)
+    add_connect_seed_order_argument(parser, '--poly_order_seed')
 
 
 def add_predict_arguments(parser: argparse.ArgumentParser) -> None:
@@ -397,7 +408,7 @@ def run_connection(
         overlap_threshold=args.overlap_thres,
         min_seed=args.min_seed,
         dist_extrapolate=args.dist_extrapolate,
-        poly_order_seed=args.poly_order_seed,
+        poly_order_seed=args.connect_poly_order_seed,
         poly_order_final=args.poly_order,
         sample_step=args.sample_step,
         max_iterations=args.iterations,
@@ -939,6 +950,7 @@ Examples:
                                 help='Distance scale factor per iteration (default: 1.5)')
     pipeline_parser.add_argument('--min_part_per_tube', type=int, default=5,
                                 help='Minimum particles per tube (default: 5)')
+    add_connect_seed_order_argument(pipeline_parser)
     
     # Prediction arguments for pipeline
     add_predict_arguments(pipeline_parser)
@@ -972,6 +984,7 @@ Examples:
                                 help='Distance scale factor per iteration (default: 1.5)')
     pipeline_mt_parser.add_argument('--min_part_per_tube', type=int, default=5,
                                 help='Minimum particles per tube (default: 5)')
+    add_connect_seed_order_argument(pipeline_mt_parser)
 
     add_twist_arguments(pipeline_mt_parser)
     pipeline_mt_parser.set_defaults(func=cmd_pipeline_mt)

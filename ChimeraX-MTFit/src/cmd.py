@@ -88,7 +88,7 @@ def mtfit(session,
     # --- 2. Build the subcommand for the requested step (or full pipeline) ---
     cmd = [_chimerax_python(), mt_fit_script, step, tmp_star, "--angpix", str(voxel_size)]
 
-    if step in ("fit", "pipeline"):
+    if step in ("fit", "connect", "pipeline"):
         cmd += ["--sample_step", str(sample_step),
                 "--min_seed", str(min_seed),
                 "--poly_order", str(poly)]

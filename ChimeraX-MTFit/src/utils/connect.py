@@ -277,6 +277,45 @@ def assess_connection_compatibility(
     return True, min_distance, reverse1, reverse2, end_to_end_distance
 
 
+def assess_mutual_connection(
+    tube1: TubeInfo,
+    tube2: TubeInfo,
+    end1: str,
+    end2: str,
+    overlap_threshold: float,
+    min_seed: int,
+    dist_extrapolate: float,
+    poly_order: int
+) -> Tuple[bool, float, bool, bool, float]:
+    """
+    Assess a connection by extrapolating from each tube toward the other.
+
+    Both extrapolations must reach the other tube. Testing only tube1 -> tube2
+    makes the result depend on tube order, and accepting a hit from either side
+    merges more distinct filaments that happen to lie on one tube's path.
+    A tube with fewer than min_seed points cannot be extrapolated, so the pair
+    is then judged on the other tube alone.
+
+    Arguments and return value are the same as assess_connection_compatibility.
+    """
+    results = []
+    for source, target, source_end, target_end in (
+        (tube1, tube2, end1, end2),
+        (tube2, tube1, end2, end1),
+    ):
+        if source.n_points >= min_seed:
+            results.append(assess_connection_compatibility(
+                source, target, source_end, target_end,
+                overlap_threshold, min_seed, dist_extrapolate, poly_order
+            ))
+
+    if not results or not all(r[0] for r in results):
+        return False, float('inf'), False, False, float('inf')
+
+    min_distance = min(r[1] for r in results)
+    return True, min_distance, end1 == 'start', end2 == 'end', results[0][4]
+
+
 def is_endpoint_to_endpoint_junction(
     coords1: np.ndarray,
     coords2: np.ndarray,
@@ -374,7 +413,7 @@ def find_tube_connections(
             
             # Try all connection configurations
             for end1, end2, description in connection_types:
-                can_connect, min_dist, rev1, rev2, simple_dist = assess_connection_compatibility(
+                can_connect, min_dist, rev1, rev2, simple_dist = assess_mutual_connection(
                     tubes[tube_id1],
                     tubes[tube_id2],
                     end1, end2,
