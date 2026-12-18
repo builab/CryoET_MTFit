@@ -81,7 +81,8 @@ def print_error(message: str) -> None:
     """Print error message."""
     print(f"[ERROR] {message}", file=sys.stderr)        
         
-def save_output_or_exit(df: pd.DataFrame, output_file: str, success_msg: str = None) -> None:
+def save_output_or_exit(df: pd.DataFrame, output_file: str, success_msg: str = None,
+                        sort_by_length: bool = True) -> None:
     """
     Save dataframe to STAR file or exit if empty.
     
@@ -90,9 +91,15 @@ def save_output_or_exit(df: pd.DataFrame, output_file: str, success_msg: str = N
     df : DataFrame to save
     output_file : path to output file
     success_msg : optional custom success message (default: "Output saved to: {output_file}")
+    sort_by_length : number tubes 1..N from most to fewest particles (default).
+        False keeps the given tube order and only closes gaps, for callers whose
+        tube order is itself meaningful (doublet order from 'sort').
+
+    Numbering is applied here rather than between pipeline steps because Connect's
+    result depends on the order tubes are passed to it.
     """
     if not df.empty:
-        df = renumber_tubes(df)
+        df = sort_tubes_by_length(df) if sort_by_length else renumber_tubes(df)
         write_star(df, output_file, overwrite=True)
         msg = success_msg if success_msg else f"Output saved to: {output_file}"
         print_success(msg)
@@ -690,7 +697,7 @@ def cmd_sort(args: argparse.Namespace) -> None:
             args.out_png = f"{tomo}.png"
             df_sorted = run_sort(df_input, args)
         
-        save_output_or_exit(df_sorted, output_file)
+        save_output_or_exit(df_sorted, output_file, sort_by_length=False)
             
     except Exception as e:
         print_error(f"{e}")
