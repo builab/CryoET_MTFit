@@ -2,6 +2,7 @@ import os
 import subprocess
 import sys
 import sysconfig
+import tempfile
 
 from chimerax.core.commands import (
     CmdDesc, register,
@@ -64,8 +65,18 @@ def mtfit(session,
           overlap_thres=100.0,
           min_part_per_tube=5,
           neighbor_rad=100.0,
-          twist_angle=0.0):
-    """Run the full MT fitting pipeline, or just a single step of it, on a particle list model."""
+          twist_angle=0.0,
+          template=None):
+    """Run the full MT fitting pipeline, or just a single step of it, on a particle list model.
+
+    template is the particle list with the original picks. Step 'predict' needs it, and
+    'twist' uses it, if given, for the polarity of each tube. The full pipeline starts
+    from the original picks, so it uses its own input.
+    """
+
+    if step == "predict" and template is None:
+        from chimerax.core.errors import UserError
+        raise UserError("Step 'predict' needs the original picks: add 'template #<model>'")
 
     mt_fit_script = _bundled_script()
     if not os.path.exists(mt_fit_script):
@@ -85,6 +96,14 @@ def mtfit(session,
     from chimerax.core.commands import run
     run(session, f'save "{tmp_star}" partlist #{".".join(str(i) for i in model.id)}')
 
+    template_star = None
+    if step == "pipeline":
+        template_star = tmp_star
+    elif step in ("predict", "twist") and template is not None:
+        # Own folder, as both lists can have the same name
+        template_star = os.path.join(tempfile.mkdtemp(prefix="mtfit_"), "original_picks.star")
+        run(session, f'save "{template_star}" partlist #{".".join(str(i) for i in template.id)}')
+
     # --- 2. Build the subcommand for the requested step (or full pipeline) ---
     cmd = [_chimerax_python(), mt_fit_script, step, tmp_star, "--angpix", str(voxel_size)]
 
@@ -100,10 +119,12 @@ def mtfit(session,
                 "--overlap_thres", str(overlap_thres),
                 "--min_part_per_tube", str(min_part_per_tube)]
     if step in ("predict", "pipeline"):
-        cmd += ["--template", tmp_star,
+        cmd += ["--template", template_star,
                 "--neighbor_rad", str(neighbor_rad)]
     if step == "twist":
         cmd += ["--twist_angle", str(twist_angle)]
+        if template_star:
+            cmd += ["--template", template_star, "--neighbor_rad", str(neighbor_rad)]
 
     # utils/ is bundled alongside this file — add to PYTHONPATH
     env = os.environ.copy()
@@ -114,7 +135,7 @@ def mtfit(session,
 
     if result.returncode != 0:
         session.logger.error(f"'{step}' failed:\n{result.stderr}")
-        _cleanup([tmp_star])
+        _cleanup([tmp_star, template_star])
         return
 
     # --- 3. Load result ---
@@ -127,13 +148,13 @@ def mtfit(session,
     else:
         session.logger.warning(f"Output file not found: {output_star}")
 
-    _cleanup([tmp_star, output_star])
+    _cleanup([tmp_star, output_star, template_star])
 
 
 def _cleanup(files):
     for f in files:
         try:
-            if os.path.exists(f):
+            if f and os.path.exists(f):
                 os.remove(f)
         except Exception:
             pass
@@ -159,6 +180,7 @@ def register_commands(logger):
             ("min_part_per_tube", IntArg),
             ("neighbor_rad",      FloatArg),
             ("twist_angle",       FloatArg),
+            ("template",          ModelArg),
         ],
         synopsis="Run the full MT fitting pipeline, or a single step (fit/clean/connect/predict), on a particle list model",
     ), mtfit)

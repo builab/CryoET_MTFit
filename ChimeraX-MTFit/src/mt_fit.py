@@ -610,6 +610,13 @@ def cmd_predict(args: argparse.Namespace) -> None:
         df_template = None
         if args.template is not None:        
            df_template = read_star(args.template) 
+           # A fitted/connected list has no orientations to copy: Rot is 0 and Tilt/Psi
+           # are made up from the curve. Using one would "succeed" with wrong angles.
+           if ('rlnHelicalTubeID' in df_template.columns and 'rlnAngleRot' in df_template.columns
+                   and (df_template['rlnAngleRot'] == 0).all()):
+               raise ValueError(
+                   "The template has rlnAngleRot = 0 for every particle, so it is a fitted or "
+                   "connected list. Use the original template-matching picks as the template.")
         
         df_predicted = run_prediction(df_input, df_template, args)
         
