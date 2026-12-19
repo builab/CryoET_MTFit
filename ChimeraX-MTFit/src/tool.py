@@ -30,6 +30,7 @@ _OUTPUT_SUFFIX = {
 }
 
 _JOINED_SUFFIX = "_joined"
+_NUMBER_FIELD_WIDTH = 110  # pixels; fits "10000.00"
 
 
 def _original_stem(name):
@@ -596,10 +597,12 @@ class MTFitTool(ToolInstance):
 
     @staticmethod
     def _typing_only(spin):
-        """Make a spin box a plain number field: no arrows, no change when scrolling over it."""
+        """Make a spin box a plain number field: no arrows, no scrolling, same width for all."""
         from Qt.QtWidgets import QAbstractSpinBox
         spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
         spin.wheelEvent = lambda event: event.ignore()
+        # macOS would otherwise size each field to the largest number it allows
+        spin.setFixedWidth(_NUMBER_FIELD_WIDTH)
         return spin
 
     def _float_spin(self, lo, hi, default, step, suffix=""):
