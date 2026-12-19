@@ -549,6 +549,14 @@ class MTFitTool(ToolInstance):
     # Widget helpers
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _typing_only(spin):
+        """Make a spin box a plain number field: no arrows, no change when scrolling over it."""
+        from Qt.QtWidgets import QAbstractSpinBox
+        spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        spin.wheelEvent = lambda event: event.ignore()
+        return spin
+
     def _float_spin(self, lo, hi, default, step, suffix=""):
         from Qt.QtWidgets import QDoubleSpinBox
         w = QDoubleSpinBox()
@@ -557,14 +565,14 @@ class MTFitTool(ToolInstance):
         w.setSingleStep(step)
         if suffix:
             w.setSuffix(f" {suffix}")
-        return w
+        return self._typing_only(w)
 
     def _int_spin(self, lo, hi, default):
         from Qt.QtWidgets import QSpinBox
         w = QSpinBox()
         w.setRange(lo, hi)
         w.setValue(default)
-        return w
+        return self._typing_only(w)
 
     def _browse_output_folder(self):
         from Qt.QtWidgets import QFileDialog
@@ -612,6 +620,22 @@ class MTFitTool(ToolInstance):
         if isinstance(opened, (list, tuple)):
             opened = opened[0] if opened else None
         return opened if opened is not None and hasattr(opened, 'id') else None
+
+    def _open_star(self, path):
+        """Open a STAR file as a particle list and return its model, or None."""
+        try:
+            return self._first_model(run(self.session, f'open "{path}" format star'))
+        finally:
+            # ArtiaX brings its options panel to the front whenever a list is opened
+            from Qt.QtCore import QTimer
+            self._bring_to_front()
+            QTimer.singleShot(0, self._bring_to_front)
+
+    def _bring_to_front(self):
+        try:
+            self.tool_window.shown = True
+        except Exception:
+            pass  # the panel was closed in the meantime
 
     def _close_model(self, model_id):
         if not model_id:
@@ -996,8 +1020,7 @@ class MTFitTool(ToolInstance):
 
             opened_model_id = None
             try:
-                opened = run(self.session, f'open "{output_path}" format star')
-                opened_model = self._first_model(opened)
+                opened_model = self._open_star(output_path)
                 if opened_model is not None:
                     self._remember_picks(opened_model, self._original_picks_of(model))
                     opened_model_id = '#' + '.'.join(str(i) for i in opened_model.id)
@@ -1214,8 +1237,7 @@ class MTFitTool(ToolInstance):
                 stats = _extract_stats(output_path)
                 opened_model_id = None
                 try:
-                    opened = run(self.session, f'open "{output_path}" format star')
-                    model = self._first_model(opened)
+                    model = self._open_star(output_path)
                     if model is not None:
                         self._remember_picks(model, result_picks)
                         opened_model_id = '#' + '.'.join(str(i) for i in model.id)
@@ -1506,8 +1528,7 @@ class MTFitTool(ToolInstance):
 
     def _open_row(self, row, path):
         try:
-            opened = run(self.session, f'open "{path}" format star')
-            model = self._first_model(opened)
+            model = self._open_star(path)
             if model is not None:
                 self._results[row]["model_id"] = '#' + '.'.join(str(i) for i in model.id)
         except Exception as e:
