@@ -3,6 +3,15 @@ Star pipeline processing modules for filamentous structure analysis.
 @Builab 2025
 """
 
+import os
+
+# The processing modules (fit, clean, connect, predict, sort, io, scoring) live only
+# in the ChimeraX plugin. Look there first, so there is a single copy to maintain;
+# this folder holds just what the plugin doesn't have (view.py).
+__path__.insert(0, os.path.join(
+    os.path.dirname(os.path.dirname(os.path.realpath(__file__))),
+    'ChimeraX-MTFit', 'src', 'utils'))
+
 # Core computational functions
 from .fit import fit_curves
 
