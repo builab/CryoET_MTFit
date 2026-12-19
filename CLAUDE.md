@@ -113,17 +113,16 @@ Gotchas:
 - This repo's own `.venv` was previously symlinked into Anaconda; it's now
   rebuilt against python.org's Python 3.11, independent of Anaconda.
 
-## A stale duplicate to watch for
+## One copy of the processing code
 
-There are **two** `utils/` packages in this repo:
-- `ChimeraX-MTFit/src/utils/` — the real, actively-used bundle code.
-- `utils/` at the repo root — an older, stale duplicate used only by the
-  standalone scripts in `scripts/`.
+`ChimeraX-MTFit/src/` holds the only copy of the processing code. The command-line
+tools in `scripts/` use it too:
+- `scripts/mt_fit.py` just runs `ChimeraX-MTFit/src/mt_fit.py`.
+- The root `utils/` package redirects `utils.fit`, `utils.connect`, etc. to
+  `ChimeraX-MTFit/src/utils/`. Only `view.py` really lives in the root folder.
 
-Depending on working directory and `PYTHONPATH`, it's easy to accidentally
-import the wrong one when testing outside ChimeraX. If a fix doesn't seem to
-take effect during manual testing, check which `utils/` actually got
-imported before assuming the fix itself is wrong.
+Don't add processing modules back to the root `utils/`. Unlike the ChimeraX
+plugin, the command line picks up changes in `src/` without a rebuild.
 
 ## Where project context lives
 

@@ -56,6 +56,11 @@ def _run_one(filepath, params, output_path):
     if step in ("clean", "pipeline", "pipeline_mt"):
         cmd += ["--dist_thres",    str(params["clean_dist_thres"]),
                 "--max_curvature", str(params["max_curvature"])]
+    if step == "connect":
+        # Same Basic-tab settings the full pipelines pass on to their Connect stage
+        cmd += ["--sample_step", str(params["sample_step"]),
+                "--min_seed",    str(params["min_seed"]),
+                "--poly_order",  str(params["poly"])]
     if step in ("connect", "pipeline", "pipeline_mt"):
         cmd += ["--dist_extrapolate",  str(params["dist_extrapolate"]),
                 "--overlap_thres",     str(params["overlap_thres"]),

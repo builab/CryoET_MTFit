@@ -7,17 +7,14 @@ CryoET_MTFit/
 ├── structure.md		# Source script
 ├── examples/			# Test example
 │   └── CCDC146C_001_particles.star     # Template matching file
+├── ChimeraX-MTFit/src/  # ChimeraX plugin; the only copy of the processing code
+│   ├── mt_fit.py       # fit, clean, connect, predict, twist, sort, pipelines
+│   └── utils/          # fit, clean, connect, predict, sort, io, scoring
 ├── utils/
-│   ├── __init__.py     # Module exports
-│   ├── fit.py          # Initial Curve fitting logic
-│   ├── clean.py        # Overlap detection & filtering logic
-│   ├── connect.py      # Line connecting logic
-│   ├── view.py      	# Visualize star file
-│   ├── predict.py      # Generate proper angles from template
-│   ├── sort.py         # Sort cilia order
-│   └── io.py           # I/O utilities
+│   ├── __init__.py     # Redirects to ChimeraX-MTFit/src/utils
+│   └── view.py      	# Visualize star file
 └── scripts/
-    ├── mt_fit.py       # CLI wrapper to fit, clean & connect
+    ├── mt_fit.py       # Runs ChimeraX-MTFit/src/mt_fit.py
     ├── view_star_.py   # CLI wrapper to visualize star file
     ├── visualize_star_angles.py   # Visualize angles from star file
     ├── combine_mtstar2relionwarp.py   # Combine star files to a single file
