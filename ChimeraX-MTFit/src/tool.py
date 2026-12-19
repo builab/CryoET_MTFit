@@ -232,7 +232,7 @@ class MTFitTool(ToolInstance):
             QPushButton, QLabel, QDoubleSpinBox, QSpinBox,
             QComboBox, QFormLayout, QSizePolicy, QGroupBox,
             QLineEdit, QTableWidget, QTableWidgetItem,
-            QAbstractItemView, QHeaderView, QFileDialog,
+            QAbstractItemView, QHeaderView, QFileDialog, QCheckBox,
         )
         from Qt.QtCore import Qt, QTimer
 
@@ -347,11 +347,9 @@ class MTFitTool(ToolInstance):
         pred_form.addRow("Rot smoothing window:", self._rot_smooth_window)
         tabs.addTab(pred_tab, "Predict / Twist")
 
-        main_layout.addWidget(tabs)
-
-        # ---- Batch & Parameters JSON section ----
-        batch_group = QGroupBox("Batch & Parameters")
-        batch_form = QFormLayout(batch_group)
+        # ---- Batch folders and parameters file: a tab, to keep the panel short ----
+        batch_tab = QWidget()
+        batch_form = QFormLayout(batch_tab)
         batch_form.setContentsMargins(8, 8, 8, 8)
 
         # Batch input folder
@@ -395,15 +393,19 @@ class MTFitTool(ToolInstance):
         # Output folder
         out_row = QHBoxLayout()
         self._output_folder_edit = QLineEdit()
-        self._output_folder_edit.setPlaceholderText("Where to save processed files (batch)")
+        self._output_folder_edit.setPlaceholderText("Where to save processed files")
         browse_out_btn = QPushButton("Browse…")
         browse_out_btn.setFixedWidth(65)
         browse_out_btn.clicked.connect(self._browse_output_folder)
         out_row.addWidget(self._output_folder_edit)
         out_row.addWidget(browse_out_btn)
         batch_form.addRow("Output folder:", out_row)
+        tabs.addTab(batch_tab, "Batch / Files")
 
-        main_layout.addWidget(batch_group)
+        # Take only the height the fields need
+        tabs.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        self._tabs, self._batch_tab = tabs, batch_tab
+        main_layout.addWidget(tabs)
 
         # ---- Two run buttons ----
         run_row = QHBoxLayout()
@@ -419,24 +421,21 @@ class MTFitTool(ToolInstance):
         run_row.addWidget(self._run_batch_btn)
         main_layout.addLayout(run_row)
 
-        # ---- Status label ----
-        self._status = QLabel("")
-        self._status.setAlignment(Qt.AlignCenter)
-        main_layout.addWidget(self._status)
-
         # ---- Manual Tube Join ----
-        # The group's own checkbox turns tube picking on. Off by default, because
-        # picking expands every selection to a whole tube, which must not happen
-        # while the user is selecting single particles, e.g. to delete them.
-        join_group = QGroupBox("Manual Tube Join (tick to select whole tubes)")
-        join_group.setCheckable(True)
-        join_group.setChecked(False)
-        join_group.setToolTip(
+        # Off by default, because picking expands every selection to a whole tube,
+        # which must not happen while the user is selecting single particles, e.g.
+        # to delete them. The controls below only show while it is on.
+        self._join_check = QCheckBox("Manual Tube Join (tick to select whole tubes)")
+        self._join_check.setToolTip(
             "On: selecting one particle selects its whole tube and fills Tube A/B.\n"
             "Off: particles are selected one by one as usual.")
-        join_group.toggled.connect(self._on_join_mode_toggled)
-        self._join_group = join_group
-        join_layout = QVBoxLayout(join_group)
+        self._join_check.toggled.connect(self._on_join_mode_toggled)
+        main_layout.addWidget(self._join_check)
+
+        self._join_content = QWidget()
+        self._join_content.setVisible(False)
+        join_layout = QVBoxLayout(self._join_content)
+        join_layout.setContentsMargins(20, 0, 0, 0)
 
         join_row = QHBoxLayout()
         join_row.addWidget(QLabel("Tube A:"))
@@ -462,13 +461,14 @@ class MTFitTool(ToolInstance):
 
         self._join_hint = QLabel("")
         self._join_hint.setWordWrap(True)
+        self._join_hint.setMinimumHeight(2 * self._join_hint.fontMetrics().lineSpacing())
         join_layout.addWidget(self._join_hint)
 
         self._join_btn = QPushButton("Join Selected Tubes")
         self._join_btn.clicked.connect(self._join_selected_tubes)
         join_layout.addWidget(self._join_btn)
 
-        main_layout.addWidget(join_group)
+        main_layout.addWidget(self._join_content)
 
         self._join_model = None
         self._join_pid_to_tube = {}
@@ -530,7 +530,8 @@ class MTFitTool(ToolInstance):
         QTimer.singleShot(0, self._position_header_checkbox)
 
         self._results_group.setVisible(False)
-        main_layout.addWidget(self._results_group)
+        main_layout.addWidget(self._results_group, 1)
+        main_layout.addStretch()  # keeps the rest at the top while there are no results
 
         # Poll timer for batch background results
         self._poll_timer = QTimer()
@@ -566,6 +567,10 @@ class MTFitTool(ToolInstance):
         folder = QFileDialog.getExistingDirectory(None, "Select output folder")
         if folder:
             self._output_folder_edit.setText(folder)
+
+    def _show_status(self, text):
+        """Show a short message in ChimeraX's status line."""
+        self.session.logger.status(f"MTFit: {text}")
 
     def _browse_picks_folder(self):
         from Qt.QtWidgets import QFileDialog
@@ -748,7 +753,7 @@ class MTFitTool(ToolInstance):
         self._join_tube_to_pids = {}
         self._join_particle_count = len(getattr(model, 'particle_ids', ()))
 
-        if not self._join_group.isChecked():
+        if not self._join_check.isChecked():
             pass  # nothing to list until the user turns tube picking on
         elif model is None:
             self.session.logger.info("MTFit: Manual Join — no particle list selected.")
@@ -793,7 +798,8 @@ class MTFitTool(ToolInstance):
         self._update_join_state()
 
     def _on_join_mode_toggled(self, on):
-        """Turn tube picking on or off with the checkbox of the Manual Tube Join group."""
+        """Turn tube picking on or off with the Manual Tube Join checkbox."""
+        self._join_content.setVisible(on)
         if on:
             self._refresh_join_tubes()
             # Use particles that are already selected as the first pick
@@ -833,18 +839,14 @@ class MTFitTool(ToolInstance):
         ready = tube_a is not None and tube_b is not None and tube_a != tube_b
         self._join_btn.setEnabled(ready)
         if message is None:
-            if not self._join_group.isChecked():
-                message = ("Off: particles are selected one by one as usual. "
-                           "Tick the box above to select and join whole tubes.")
-            elif not self._join_tube_to_pids:
+            if not self._join_tube_to_pids:
                 message = ("The particle list chosen at the top has no tubes. "
                            "Choose a fitted or connected one.")
             elif ready:
                 message = (f"Ready to join tubes {tube_a} and {tube_b}. "
                            "Click a different tube to start over.")
             elif tube_a is None and tube_b is None:
-                message = ("Select a particle on each tube in the 3D view, one after the "
-                           "other or both together, or use the menus.")
+                message = "Select a particle on each tube in the 3D view, or use the menus."
             elif tube_a == tube_b:
                 message = "Tube A and Tube B are the same. Choose a different tube for one of them."
             else:
@@ -881,7 +883,7 @@ class MTFitTool(ToolInstance):
         selection already matches Tube A/B.
         """
         model = self._join_model
-        if not self._join_group.isChecked() or model is None or not self._join_tube_to_pids:
+        if not self._join_check.isChecked() or model is None or not self._join_tube_to_pids:
             return
         try:
             if model.deleted:
@@ -1119,6 +1121,7 @@ class MTFitTool(ToolInstance):
             return
         folder = self._batch_folder_edit.text().strip()
         if not folder:
+            self._tabs.setCurrentWidget(self._batch_tab)
             self.session.logger.error("MTFit: set a Batch folder first.")
             return
         self._auto_save_json()
@@ -1135,14 +1138,14 @@ class MTFitTool(ToolInstance):
 
         picks = self._picks_combo.currentData()  # None for steps that don't use them
         if self._step_combo.currentData() == "predict" and picks is None:
-            self._status.setText("Choose the original picks for Predict (below Particle list).")
+            self._show_status("choose the original picks for Predict")
             self.session.logger.error(
                 "MTFit: Predict copies angles from the original template-matching picks. "
                 "Choose them under 'Original picks', or use Browse… to find the file.")
             return
 
         self._auto_save_json()
-        self._status.setText("Running…")
+        self._show_status("running…")
         self._run_btn.setEnabled(False)
         self._run_batch_btn.setEnabled(False)
 
@@ -1152,7 +1155,7 @@ class MTFitTool(ToolInstance):
         model = next((m for m in self.session.models
                       if '#' + '.'.join(str(i) for i in m.id) == model_id), None)
         if model is None:
-            self._status.setText("Model not found.")
+            self._show_status("particle list not found")
             self._run_btn.setEnabled(True)
             self._run_batch_btn.setEnabled(True)
             return
@@ -1189,7 +1192,7 @@ class MTFitTool(ToolInstance):
             if returncode != 0:
                 lines = [l for l in stderr.strip().splitlines() if l.strip()]
                 note  = lines[-1] if lines else "Unknown error"
-                self._status.setText("Failed — see Log.")
+                self._show_status("failed — see Log")
                 self.session.logger.error(f"MTFit '{step}' failed:\n{stderr}")
                 result = dict(status="failed", path=tmp_star, output_path=None,
                               in_particles="?", note=note,
@@ -1214,11 +1217,11 @@ class MTFitTool(ToolInstance):
                         opened_model_id = '#' + '.'.join(str(i) for i in model.id)
                 except Exception as e:
                     self.session.logger.warning(f"MTFit: could not auto-open result: {e}")
-                self._status.setText("Done.")
+                self._show_status("done")
                 result = dict(status="good", path=tmp_star, output_path=output_path,
                               in_particles=in_count, note="", model_id=opened_model_id, **stats)
         except Exception as e:
-            self._status.setText("Error — see Log.")
+            self._show_status("error — see Log")
             self.session.logger.error(f"MTFit: unexpected error in '{step}': {e}")
             result = dict(status="failed", path=tmp_star, output_path=None,
                           in_particles="?", note=str(e),
@@ -1281,7 +1284,7 @@ class MTFitTool(ToolInstance):
                 self._table.setItem(i, col, QTableWidgetItem(""))
             self._results.append({"status": "pending", "path": path})
 
-        self._status.setText(f"0 / {len(star_files)}")
+        self._run_batch_btn.setText(f"Running 0 / {len(star_files)}…")
         self._poll_timer.start(200)
 
         out_dir  = self._output_folder_edit.text().strip() or folder
@@ -1359,7 +1362,8 @@ class MTFitTool(ToolInstance):
                 good = sum(1 for r in self._results if r.get("status") == "good")
                 prob = sum(1 for r in self._results
                            if r.get("status") in ("problematic", "failed"))
-                self._status.setText(f"Done — {good} good, {prob} problematic")
+                self._run_batch_btn.setText("Run Batch")
+                self._show_status(f"batch done — {good} good, {prob} problematic")
                 self._auto_save_csv()
                 break
 
@@ -1367,7 +1371,7 @@ class MTFitTool(ToolInstance):
             self._results[i] = result
             self._fill_row(i, result)
             done = sum(1 for r in self._results if r.get("status") != "pending")
-            self._status.setText(f"{done} / {len(self._results)}")
+            self._run_batch_btn.setText(f"Running {done} / {len(self._results)}…")
 
     # ------------------------------------------------------------------
     # Results table
