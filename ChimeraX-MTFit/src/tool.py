@@ -154,6 +154,16 @@ def _save_particle_list_without_tomoname(model, save_path, key=TOMO_KEY, clean_m
     return save_path 
 
 
+def _default_params_json():
+    """Default location of the saved parameters: the Desktop, or home if there is none."""
+    from Qt.QtCore import QStandardPaths
+    # Ask Qt rather than assume ~/Desktop, which can be renamed or moved (e.g. OneDrive)
+    folder = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DesktopLocation)
+    if not folder or not os.path.isdir(folder):
+        folder = os.path.expanduser("~")
+    return os.path.join(folder, "mtfit_params.json")
+
+
 class MTFitTool(ToolInstance):
 
     SESSION_ENDURING = False
@@ -324,7 +334,7 @@ class MTFitTool(ToolInstance):
 
         json_row = QHBoxLayout()
         self._json_edit = QLineEdit()
-        self._json_edit.setPlaceholderText("Auto-saved on each run")
+        self._json_edit.setPlaceholderText("Auto-saved to Desktop on each run")
         load_json_btn = QPushButton("Load…")
         load_json_btn.setFixedWidth(50)
         load_json_btn.clicked.connect(self._load_json)
@@ -369,20 +379,34 @@ class MTFitTool(ToolInstance):
         main_layout.addWidget(self._status)
 
         # ---- Manual Tube Join ----
-        join_group = QGroupBox("Manual Tube Join")
+        # The group's own checkbox turns tube picking on. Off by default, because
+        # picking expands every selection to a whole tube, which must not happen
+        # while the user is selecting single particles, e.g. to delete them.
+        join_group = QGroupBox("Manual Tube Join (tick to select whole tubes)")
+        join_group.setCheckable(True)
+        join_group.setChecked(False)
+        join_group.setToolTip(
+            "On: selecting one particle selects its whole tube and fills Tube A/B.\n"
+            "Off: particles are selected one by one as usual.")
+        join_group.toggled.connect(self._on_join_mode_toggled)
+        self._join_group = join_group
         join_layout = QVBoxLayout(join_group)
 
         join_row = QHBoxLayout()
         join_row.addWidget(QLabel("Tube A:"))
         self._join_tube_a = QComboBox()
         self._join_tube_a.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self._join_tube_a.currentIndexChanged.connect(self._highlight_join_selection)
+        self._join_tube_a.currentIndexChanged.connect(self._on_join_tubes_edited)
         join_row.addWidget(self._join_tube_a)
         join_row.addWidget(QLabel("Tube B:"))
         self._join_tube_b = QComboBox()
         self._join_tube_b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self._join_tube_b.currentIndexChanged.connect(self._highlight_join_selection)
+        self._join_tube_b.currentIndexChanged.connect(self._on_join_tubes_edited)
         join_row.addWidget(self._join_tube_b)
+        clear_join_btn = QPushButton("Clear")
+        clear_join_btn.setToolTip("Empty Tube A and Tube B and start picking again")
+        clear_join_btn.clicked.connect(self._clear_join_tubes)
+        join_row.addWidget(clear_join_btn)
         refresh_join_btn = QPushButton("↻")
         refresh_join_btn.setFixedWidth(28)
         refresh_join_btn.setToolTip("Refresh tube list from the selected particle list")
@@ -390,12 +414,9 @@ class MTFitTool(ToolInstance):
         join_row.addWidget(refresh_join_btn)
         join_layout.addLayout(join_row)
 
-        join_hint = QLabel(
-            "Pick two tubes above, or select particles in the 3D view — selecting "
-            "any particle of a tube auto-selects the whole tube and fills Tube A/B."
-        )
-        join_hint.setWordWrap(True)
-        join_layout.addWidget(join_hint)
+        self._join_hint = QLabel("")
+        self._join_hint.setWordWrap(True)
+        join_layout.addWidget(self._join_hint)
 
         self._join_btn = QPushButton("Join Selected Tubes")
         self._join_btn.clicked.connect(self._join_selected_tubes)
@@ -406,8 +427,7 @@ class MTFitTool(ToolInstance):
         self._join_model = None
         self._join_pid_to_tube = {}
         self._join_tube_to_pids = {}
-        self._join_syncing = False
-        self._join_next_slot = 'a'
+        self._join_particle_count = 0
         self._selection_handler = self.session.triggers.add_handler(
             SELECTION_CHANGED, self._on_chimerax_selection_changed)
 
@@ -555,6 +575,9 @@ class MTFitTool(ToolInstance):
             self.session.logger.warning(f"MTFit: could not close model {model_id}: {e}")
 
     def _refresh_models(self):
+        """Rebuild the particle list menu, keeping the current choice if it is still open."""
+        previous_id = self._model_combo.currentData()
+        self._model_combo.blockSignals(True)
         self._model_combo.clear()
         for m in self.session.models:
             if hasattr(m, 'name') and m.name.endswith('.star'):
@@ -562,6 +585,13 @@ class MTFitTool(ToolInstance):
                 self._model_combo.addItem(f"{id_str} — {m.name}", userData=id_str)
         if self._model_combo.count() == 0:
             self._model_combo.addItem("No particle lists found")
+        elif previous_id:
+            self._model_combo.setCurrentIndex(max(0, self._model_combo.findData(previous_id)))
+        self._model_combo.blockSignals(False)
+
+        # Opening or closing an unrelated model must not discard the tubes picked so far
+        if self._get_selected_model() is not self._join_model or not self._join_tube_to_pids:
+            self._refresh_join_tubes()
 
     def _get_model_by_id(self, model_id):
         return next((m for m in self.session.models
@@ -584,14 +614,19 @@ class MTFitTool(ToolInstance):
         self._join_tube_b.blockSignals(True)
         self._join_tube_a.clear()
         self._join_tube_b.clear()
+        # Start empty, so that picks in the 3D view have a free slot to go to
+        self._join_tube_a.addItem("Select…", userData=None)
+        self._join_tube_b.addItem("Select…", userData=None)
 
         model = self._get_selected_model()
         self._join_model = model
         self._join_pid_to_tube = {}
         self._join_tube_to_pids = {}
-        self._join_next_slot = 'a'
+        self._join_particle_count = len(getattr(model, 'particle_ids', ()))
 
-        if model is None:
+        if not self._join_group.isChecked():
+            pass  # nothing to list until the user turns tube picking on
+        elif model is None:
             self.session.logger.info("MTFit: Manual Join — no particle list selected.")
         elif not (hasattr(model, 'get_particle') and hasattr(model, 'particle_ids')):
             self.session.logger.warning(
@@ -629,87 +664,156 @@ class MTFitTool(ToolInstance):
                 self._join_tube_a.addItem(label, userData=tube_id)
                 self._join_tube_b.addItem(label, userData=tube_id)
 
-        if self._join_tube_a.count() == 0:
-            self._join_tube_a.addItem("—", userData=None)
-            self._join_tube_b.addItem("—", userData=None)
-
         self._join_tube_a.blockSignals(False)
         self._join_tube_b.blockSignals(False)
+        self._update_join_state()
+
+    def _on_join_mode_toggled(self, on):
+        """Turn tube picking on or off with the checkbox of the Manual Tube Join group."""
+        if on:
+            self._refresh_join_tubes()
+            # Use particles that are already selected as the first pick
+            self._on_chimerax_selection_changed(None, None)
+        else:
+            # Don't leave whole tubes selected, where a later delete would remove them
+            if self._join_tube_a.currentData() is not None or self._join_tube_b.currentData() is not None:
+                self._clear_join_tubes()
+            self._refresh_join_tubes()
+
+    def _join_particles_changed(self):
+        """True if particles were deleted or added since the tubes were last listed."""
+        return len(self._join_model.particle_ids) != self._join_particle_count
+
+    def _on_join_tubes_edited(self, *_):
+        """A tube was chosen from one of the dropdowns."""
+        self._highlight_join_selection()
+        self._update_join_state()
+
+    def _clear_join_tubes(self, *_):
+        self._set_join_tubes(None, None)
+
+    def _set_join_tubes(self, tube_a, tube_b):
+        """Show these tubes (None = empty) in Tube A/B and highlight them in the 3D view."""
+        for combo, tube_id in ((self._join_tube_a, tube_a), (self._join_tube_b, tube_b)):
+            combo.blockSignals(True)
+            # Item 0 is the empty "Select…" entry
+            combo.setCurrentIndex(0 if tube_id is None else max(0, combo.findData(tube_id)))
+            combo.blockSignals(False)
+        self._highlight_join_selection()
+        self._update_join_state()
+
+    def _update_join_state(self, message=None):
+        """Tell the user what to pick next, and allow joining only two different tubes."""
+        tube_a = self._join_tube_a.currentData()
+        tube_b = self._join_tube_b.currentData()
+        ready = tube_a is not None and tube_b is not None and tube_a != tube_b
+        self._join_btn.setEnabled(ready)
+        if message is None:
+            if not self._join_group.isChecked():
+                message = ("Off: particles are selected one by one as usual. "
+                           "Tick the box above to select and join whole tubes.")
+            elif not self._join_tube_to_pids:
+                message = ("The particle list chosen at the top has no tubes. "
+                           "Choose a fitted or connected one.")
+            elif ready:
+                message = (f"Ready to join tubes {tube_a} and {tube_b}. "
+                           "Click a different tube to start over.")
+            elif tube_a is None and tube_b is None:
+                message = ("Select a particle on each tube in the 3D view, one after the "
+                           "other or both together, or use the menus.")
+            elif tube_a == tube_b:
+                message = "Tube A and Tube B are the same. Choose a different tube for one of them."
+            else:
+                message = (f"Tube {tube_a if tube_a is not None else tube_b} picked. "
+                           "Now select a particle on the other tube.")
+        self._join_hint.setText(message)
 
     def _highlight_join_selection(self):
         """Select both chosen tubes' particles in the 3D view."""
-        if self._join_model is None or self._join_syncing:
+        model = self._join_model
+        if model is None or not self._join_tube_to_pids:
             return
-        tube_a = self._join_tube_a.currentData()
-        tube_b = self._join_tube_b.currentData()
         wanted_pids = set()
-        if tube_a is not None:
-            wanted_pids.update(self._join_tube_to_pids.get(tube_a, []))
-        if tube_b is not None:
-            wanted_pids.update(self._join_tube_to_pids.get(tube_b, []))
-
-        self._join_syncing = True
+        for combo in (self._join_tube_a, self._join_tube_b):
+            wanted_pids.update(self._join_tube_to_pids.get(combo.currentData(), []))
         try:
-            mask = np.array([pid in wanted_pids for pid in self._join_model.particle_ids])
-            self._join_model.selected_particles = mask
+            mask = np.array([pid in wanted_pids for pid in model.particle_ids], dtype=bool)
+            # Only write real changes: each write makes ChimeraX report a new selection
+            if not np.array_equal(mask, model.selected_particles):
+                model.selected_particles = mask
         except Exception as e:
             self.session.logger.warning(f"MTFit: could not highlight tube selection: {e}")
-        finally:
-            self._join_syncing = False
 
     def _on_chimerax_selection_changed(self, trigger_name, data):
-        """When the user selects particles in the 3D view, auto-expand the
-        selection to the whole tube and fill Tube A/B in rotation: 1st distinct
-        tube picked goes to A, 2nd to B, 3rd back to A (overwriting), and so on
-        -- so redoing a wrong pick is just "select again", no extra buttons."""
-        if self._join_syncing or self._join_model is None:
-            return
+        """
+        Fill Tube A/B from particles the user selects in the 3D view.
+
+        One particle is enough to pick its whole tube. A selection covering two
+        tubes fills both. A single tube goes to the first empty slot; if both are
+        already filled, it starts a new pair.
+
+        ChimeraX reports selection changes on the next frame, so this also runs
+        after our own highlighting. It must therefore change nothing when the
+        selection already matches Tube A/B.
+        """
         model = self._join_model
+        if not self._join_group.isChecked() or model is None or not self._join_tube_to_pids:
+            return
         try:
             if model.deleted:
                 return
+            if self._join_particles_changed():
+                self._refresh_join_tubes()
             mask = model.selected_particles
+            if mask is None:
+                return
+            selected = {self._join_pid_to_tube[pid]
+                        for pid, sel in zip(model.particle_ids, mask)
+                        if sel and pid in self._join_pid_to_tube}
         except Exception:
             return
-        if mask is None:
+
+        if not selected:
+            other = self._other_selected_particle_list()
+            if other is not None:
+                self._update_join_state(
+                    f"The selected particles are in {other.name}. "
+                    "Choose that particle list at the top to join its tubes.")
             return
 
-        selected_pids = [pid for pid, sel in zip(model.particle_ids, mask) if sel]
-        if not selected_pids:
+        tube_a = self._join_tube_a.currentData()
+        tube_b = self._join_tube_b.currentData()
+        current = {t for t in (tube_a, tube_b) if t is not None}
+        new = selected - current
+
+        if len(selected) > 2:
+            self._update_join_state(
+                f"{len(selected)} tubes are selected. Select particles on two tubes only.")
+            self._join_btn.setEnabled(False)  # the highlight no longer matches Tube A/B
             return
+        if len(selected) == 2:
+            if new:
+                # Keep a tube that was already picked as Tube A
+                tube_a, tube_b = sorted(selected, key=lambda t: (t not in current, t))
+        elif new:
+            tube_id = next(iter(new))
+            if tube_a is None:
+                tube_a = tube_id
+            elif tube_b is None:
+                tube_b = tube_id
+            else:
+                tube_a, tube_b = tube_id, None
+        self._set_join_tubes(tube_a, tube_b)
 
-        tube_ids = {self._join_pid_to_tube[pid] for pid in selected_pids
-                    if pid in self._join_pid_to_tube}
-        if len(tube_ids) != 1:
-            return  # ambiguous selection spanning multiple tubes -- don't guess
-        tube_id = next(iter(tube_ids))
-
-        # Expand the selection to the whole tube, if it wasn't already
-        full_pids = set(self._join_tube_to_pids.get(tube_id, []))
-        if full_pids != set(selected_pids):
-            self._join_syncing = True
-            try:
-                mask_full = np.array([pid in full_pids for pid in model.particle_ids])
-                model.selected_particles = mask_full
-            except Exception:
-                pass
-            finally:
-                self._join_syncing = False
-
-        # Don't re-fill a slot that already holds this exact tube
-        current_a = self._join_tube_a.currentData()
-        current_b = self._join_tube_b.currentData()
-        if tube_id in (current_a, current_b):
-            return
-
-        target_combo = self._join_tube_a if self._join_next_slot == 'a' else self._join_tube_b
-        idx = target_combo.findData(tube_id)
-        if idx >= 0:
-            target_combo.blockSignals(True)
-            target_combo.setCurrentIndex(idx)
-            target_combo.blockSignals(False)
-            self._join_next_slot = 'b' if self._join_next_slot == 'a' else 'a'
-            self._highlight_join_selection()
+    def _other_selected_particle_list(self):
+        """Another open particle list that has selected particles, if any."""
+        for m in self.session.models:
+            if m is self._join_model or not hasattr(m, 'selected_particles'):
+                continue
+            mask = m.selected_particles
+            if mask is not None and np.any(mask):
+                return m
+        return None
 
     def _join_selected_tubes(self):
         tube_a = self._join_tube_a.currentData()
@@ -720,6 +824,10 @@ class MTFitTool(ToolInstance):
         model = self._join_model
         if model is None:
             self.session.logger.error("MTFit: no particle list selected.")
+            return
+        if self._join_particles_changed():
+            self._refresh_join_tubes()
+            self._update_join_state("The particle list has changed. Select the two tubes again.")
             return
 
         model_id = '#' + '.'.join(str(i) for i in model.id)
@@ -786,6 +894,7 @@ class MTFitTool(ToolInstance):
             except Exception:
                 pass
             self._refresh_join_tubes()
+            self._highlight_join_selection()  # drop the finished pair's highlight
 
     # ------------------------------------------------------------------
     # Batch folder + JSON
@@ -842,7 +951,7 @@ class MTFitTool(ToolInstance):
         """Save params to the path in the JSON field, or default path if empty."""
         path = self._json_edit.text().strip()
         if not path:
-            path = os.path.join(os.path.expanduser("~"), "mtfit_params.json")
+            path = _default_params_json()
             self._json_edit.setText(path)
         try:
             with open(path, "w") as f:
@@ -867,7 +976,8 @@ class MTFitTool(ToolInstance):
     def _save_json_as(self):
         from Qt.QtWidgets import QFileDialog
         path, _ = QFileDialog.getSaveFileName(
-            None, "Save parameters JSON", "mtfit_params.json", "JSON files (*.json)"
+            None, "Save parameters JSON", self._json_edit.text().strip() or _default_params_json(),
+            "JSON files (*.json)"
         )
         if not path:
             return
