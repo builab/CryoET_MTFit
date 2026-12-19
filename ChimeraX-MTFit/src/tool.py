@@ -233,6 +233,7 @@ class MTFitTool(ToolInstance):
             QComboBox, QFormLayout, QSizePolicy, QGroupBox,
             QLineEdit, QTableWidget, QTableWidgetItem,
             QAbstractItemView, QHeaderView, QFileDialog, QCheckBox,
+            QToolButton,
         )
         from Qt.QtCore import Qt, QTimer
 
@@ -351,13 +352,20 @@ class MTFitTool(ToolInstance):
         batch_tab = QWidget()
         batch_form = QFormLayout(batch_tab)
         batch_form.setContentsMargins(8, 8, 8, 8)
+        batch_form.setVerticalSpacing(6)
+
+        def _small_button(text):
+            # macOS push buttons are much taller than text fields and would
+            # spread the rows apart; tool buttons are not
+            button = QToolButton()
+            button.setText(text)
+            return button
 
         # Batch input folder
         folder_row = QHBoxLayout()
         self._batch_folder_edit = QLineEdit()
         self._batch_folder_edit.setPlaceholderText("Folder of .star files for batch run")
-        browse_folder_btn = QPushButton("Browse…")
-        browse_folder_btn.setFixedWidth(65)
+        browse_folder_btn = _small_button("Browse…")
         browse_folder_btn.clicked.connect(self._browse_batch_folder)
         folder_row.addWidget(self._batch_folder_edit)
         folder_row.addWidget(browse_folder_btn)
@@ -369,8 +377,7 @@ class MTFitTool(ToolInstance):
         self._picks_folder_edit.setToolTip(
             "Folder with the original picks, matched by file name:\n"
             "x_fitted_cleaned_connected.star uses x.star")
-        browse_picks_folder_btn = QPushButton("Browse…")
-        browse_picks_folder_btn.setFixedWidth(65)
+        browse_picks_folder_btn = _small_button("Browse…")
         browse_picks_folder_btn.clicked.connect(self._browse_picks_folder)
         picks_folder_row.addWidget(self._picks_folder_edit)
         picks_folder_row.addWidget(browse_picks_folder_btn)
@@ -379,11 +386,9 @@ class MTFitTool(ToolInstance):
         json_row = QHBoxLayout()
         self._json_edit = QLineEdit()
         self._json_edit.setPlaceholderText("Auto-saved to Desktop on each run")
-        load_json_btn = QPushButton("Load…")
-        load_json_btn.setFixedWidth(50)
+        load_json_btn = _small_button("Load…")
         load_json_btn.clicked.connect(self._load_json)
-        save_json_btn = QPushButton("Save…")
-        save_json_btn.setFixedWidth(50)
+        save_json_btn = _small_button("Save…")
         save_json_btn.clicked.connect(self._save_json_as)
         json_row.addWidget(self._json_edit)
         json_row.addWidget(load_json_btn)
@@ -394,8 +399,7 @@ class MTFitTool(ToolInstance):
         out_row = QHBoxLayout()
         self._output_folder_edit = QLineEdit()
         self._output_folder_edit.setPlaceholderText("Where to save processed files")
-        browse_out_btn = QPushButton("Browse…")
-        browse_out_btn.setFixedWidth(65)
+        browse_out_btn = _small_button("Browse…")
         browse_out_btn.clicked.connect(self._browse_output_folder)
         out_row.addWidget(self._output_folder_edit)
         out_row.addWidget(browse_out_btn)
