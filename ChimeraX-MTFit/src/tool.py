@@ -4,7 +4,9 @@ import queue
 import subprocess
 import sys
 import sysconfig
+import tempfile
 import threading
+import weakref
 
 import numpy as np
 
@@ -25,6 +27,30 @@ _OUTPUT_SUFFIX = {
     "pipeline_mt": "_processed",
     "twist":       "_twisted",
 }
+
+_JOINED_SUFFIX = "_joined"
+
+
+def _original_stem(name):
+    """File name of the original picks behind a result: 'x_fitted_cleaned.star' -> 'x'."""
+    stem = os.path.basename(name)
+    if stem.lower().endswith(".star"):
+        stem = stem[:-5]
+    suffixes = (*_OUTPUT_SUFFIX.values(), _JOINED_SUFFIX)
+    while True:
+        suffix = next((x for x in suffixes if stem.endswith(x) and stem != x), None)
+        if suffix is None:
+            return stem
+        stem = stem[:-len(suffix)]
+
+
+def _find_picks_file(result_path, folder):
+    """The original picks in `folder` that a result file was made from, or None."""
+    path = os.path.join(folder, _original_stem(result_path) + ".star")
+    if os.path.isfile(path) and os.path.abspath(path) != os.path.abspath(result_path):
+        return path
+    return None
+
 
 _STEPS = ("pipeline", "fit", "clean", "connect", "predict")
 
@@ -66,14 +92,15 @@ def _run_one(filepath, params, output_path):
                 "--overlap_thres",     str(params["overlap_thres"]),
                 "--min_part_per_tube", str(params["min_part_per_tube"])]
     if step in ("predict", "pipeline"):
-        cmd += ["--template",     filepath,
+        # The pipeline's input is the original picks; a lone Predict gets them separately
+        cmd += ["--template",     filepath if step == "pipeline" else params["template"],
                 "--neighbor_rad", str(params["neighbor_rad"]),
                 "--rot_smooth_factor", str(params["rot_smooth_factor"]),
                 "--rot_smooth_window", str(params["rot_smooth_window"])]
     if step == "twist":
         cmd += ["--twist_angle", str(params["twist_angle"])]
-        if params.get("twist_template"):
-            cmd += ["--template", params["twist_template"],
+        if params.get("template"):
+            cmd += ["--template", params["template"],
                     "--neighbor_rad", str(params["neighbor_rad"])]
     if step == "pipeline_mt":
         # Starts from the raw picks, so the input file is already its own
@@ -175,6 +202,9 @@ class MTFitTool(ToolInstance):
 
         from chimerax.ui import MainToolWindow
         self.tool_window = MainToolWindow(self)
+        # particle list -> weakref to the list, or path of the file, with its original picks
+        self._picks_for = weakref.WeakKeyDictionary()
+        self._browsed_picks = []
         self._build_ui()
         self.tool_window.manage(placement=None)
 
@@ -217,6 +247,7 @@ class MTFitTool(ToolInstance):
         self._model_combo = QComboBox()
         self._model_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._model_combo.currentIndexChanged.connect(self._refresh_join_tubes)
+        self._model_combo.currentIndexChanged.connect(self._refresh_picks)
         model_row.addWidget(self._model_combo)
         refresh_btn = QPushButton("↻")
         refresh_btn.setFixedWidth(28)
@@ -224,6 +255,26 @@ class MTFitTool(ToolInstance):
         refresh_btn.clicked.connect(self._refresh_models)
         model_row.addWidget(refresh_btn)
         main_layout.addLayout(model_row)
+
+        # ---- Original picks (template for Predict / Twist) ----
+        picks_row = QHBoxLayout()
+        self._picks_label = QLabel("Original picks:")
+        self._picks_label.setToolTip(
+            "The template-matching particle list that the tubes were fitted from.\n"
+            "Fit and Connect set rlnAngleRot to 0; Predict copies the real angles back\n"
+            "from these picks. Twist uses them only for the polarity of each tube.\n"
+            "Full pipelines start from the original picks, so they don't need this.")
+        picks_row.addWidget(self._picks_label)
+        self._picks_combo = QComboBox()
+        self._picks_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._picks_combo.setToolTip(self._picks_label.toolTip())
+        self._picks_combo.currentIndexChanged.connect(self._on_picks_chosen)
+        picks_row.addWidget(self._picks_combo)
+        self._picks_browse_btn = QPushButton("Browse…")
+        self._picks_browse_btn.setFixedWidth(65)
+        self._picks_browse_btn.clicked.connect(self._browse_picks)
+        picks_row.addWidget(self._picks_browse_btn)
+        main_layout.addLayout(picks_row)
 
         # ---- Step selector ----
         step_row = QHBoxLayout()
@@ -292,24 +343,6 @@ class MTFitTool(ToolInstance):
         pred_form.addRow("Neighbor radius (Å):", self._neighbor_rad)
         pred_form.addRow("Twist angle/particle (°):", self._twist_angle)
 
-        twist_template_row = QHBoxLayout()
-        self._twist_template_edit = QLineEdit()
-        self._twist_template_edit.setPlaceholderText("Optional: original raw picks, for polarity")
-        self._twist_template_browse_btn = QPushButton("Browse…")
-        self._twist_template_browse_btn.setFixedWidth(65)
-        self._twist_template_browse_btn.clicked.connect(self._browse_twist_template)
-        twist_template_row.addWidget(self._twist_template_edit)
-        twist_template_row.addWidget(self._twist_template_browse_btn)
-        self._twist_template_label = QLabel("Polarity reference (optional):")
-        self._twist_template_label.setToolTip(
-            "Original raw (pre-Fit) picks. Used only to determine each tube's real\n"
-            "polarity so the twist increment is applied with consistent handedness\n"
-            "across tubes -- not saved or kept as output. If left empty, twist falls\n"
-            "back to row order only, which is self-consistent per tube but not\n"
-            "guaranteed consistent between different tubes."
-        )
-        pred_form.addRow(self._twist_template_label, twist_template_row)
-
         pred_form.addRow("Rot smoothing factor (0-1):", self._rot_smooth_factor)
         pred_form.addRow("Rot smoothing window:", self._rot_smooth_window)
         tabs.addTab(pred_tab, "Predict / Twist")
@@ -331,6 +364,19 @@ class MTFitTool(ToolInstance):
         folder_row.addWidget(self._batch_folder_edit)
         folder_row.addWidget(browse_folder_btn)
         batch_form.addRow("Batch folder:", folder_row)
+
+        picks_folder_row = QHBoxLayout()
+        self._picks_folder_edit = QLineEdit()
+        self._picks_folder_edit.setPlaceholderText("Predict / Twist only (default: batch folder)")
+        self._picks_folder_edit.setToolTip(
+            "Folder with the original picks, matched by file name:\n"
+            "x_fitted_cleaned_connected.star uses x.star")
+        browse_picks_folder_btn = QPushButton("Browse…")
+        browse_picks_folder_btn.setFixedWidth(65)
+        browse_picks_folder_btn.clicked.connect(self._browse_picks_folder)
+        picks_folder_row.addWidget(self._picks_folder_edit)
+        picks_folder_row.addWidget(browse_picks_folder_btn)
+        batch_form.addRow("Original picks folder:", picks_folder_row)
 
         json_row = QHBoxLayout()
         self._json_edit = QLineEdit()
@@ -521,13 +567,11 @@ class MTFitTool(ToolInstance):
         if folder:
             self._output_folder_edit.setText(folder)
 
-    def _browse_twist_template(self):
+    def _browse_picks_folder(self):
         from Qt.QtWidgets import QFileDialog
-        path, _ = QFileDialog.getOpenFileName(
-            None, "Select original raw picks (polarity reference)", "", "STAR files (*.star)"
-        )
-        if path:
-            self._twist_template_edit.setText(path)
+        folder = QFileDialog.getExistingDirectory(None, "Select folder with the original picks")
+        if folder:
+            self._picks_folder_edit.setText(folder)
 
     def _on_models_changed(self, trigger_name, changes):
         self._refresh_models()
@@ -541,13 +585,7 @@ class MTFitTool(ToolInstance):
         uses_twist = step in ("twist", "pipeline_mt")
         self._twist_angle.setEnabled(uses_twist)
 
-        # The polarity-reference field is only relevant for standalone Twist --
-        # the MT pipeline starts from the raw picks itself, so it automatically
-        # uses its own input as the polarity reference, no field needed.
-        is_standalone_twist = step == "twist"
-        self._twist_template_edit.setEnabled(is_standalone_twist)
-        self._twist_template_label.setEnabled(is_standalone_twist)
-        self._twist_template_browse_btn.setEnabled(is_standalone_twist)
+        self._refresh_picks()
 
         if uses_twist:
             self._twist_angle.setToolTip(
@@ -589,6 +627,8 @@ class MTFitTool(ToolInstance):
             self._model_combo.setCurrentIndex(max(0, self._model_combo.findData(previous_id)))
         self._model_combo.blockSignals(False)
 
+        self._refresh_picks()
+
         # Opening or closing an unrelated model must not discard the tubes picked so far
         if self._get_selected_model() is not self._join_model or not self._join_tube_to_pids:
             self._refresh_join_tubes()
@@ -603,6 +643,90 @@ class MTFitTool(ToolInstance):
         if not model_id:
             return None
         return self._get_model_by_id(model_id)
+
+    # ------------------------------------------------------------------
+    # Original picks (template for Predict / Twist)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _model_id_string(model):
+        return '#' + '.'.join(str(i) for i in model.id)
+
+    def _original_picks_of(self, model):
+        """
+        The original picks behind a particle list, as a model ID or file path, or None.
+
+        Uses what MTFit recorded when it made the list or what the user chose for it,
+        else an open list with the same name minus MTFit's suffixes.
+        """
+        if model is None:
+            return None
+        known = self._picks_for.get(model)
+        if isinstance(known, str):
+            if os.path.isfile(known):
+                return known
+        elif known is not None:
+            picks = known()
+            if picks is not None and any(m is picks for m in self.session.models):
+                return self._model_id_string(picks)
+        stem = _original_stem(model.name)
+        for m in self.session.models:
+            if m is not model and getattr(m, 'name', None) == stem + ".star":
+                return self._model_id_string(m)
+        return None
+
+    def _remember_picks(self, model, picks):
+        """Record the original picks (model ID, file path or None) of a particle list."""
+        if model is None:
+            return
+        if picks is None:
+            self._picks_for.pop(model, None)
+        elif picks.startswith('#'):
+            self._picks_for[model] = weakref.ref(self._get_model_by_id(picks))
+        else:
+            self._picks_for[model] = picks
+
+    def _refresh_picks(self, *_):
+        """Rebuild the Original picks menu for the current particle list and step."""
+        step = self._step_combo.currentData()
+        used = step in ("predict", "twist")
+        model = self._get_selected_model()
+        self._picks_combo.blockSignals(True)
+        self._picks_combo.clear()
+        self._picks_combo.addItem(
+            {"predict": "Select the original picks…",
+             "twist": "None (optional, for tube polarity)",
+             "pipeline": "Not needed: uses the particle list above",
+             "pipeline_mt": "Not needed: uses the particle list above"}.get(
+                 step, "Not needed for this step"), userData=None)
+        if used:
+            for m in self.session.models:
+                # The list being processed has no real angles of its own to offer
+                if m is not model and getattr(m, 'name', '').endswith('.star'):
+                    id_str = self._model_id_string(m)
+                    self._picks_combo.addItem(f"{id_str} — {m.name}", userData=id_str)
+            for path in self._browsed_picks:
+                self._picks_combo.addItem(os.path.basename(path), userData=path)
+            picks = self._original_picks_of(model)
+            if picks is not None:
+                self._picks_combo.setCurrentIndex(max(0, self._picks_combo.findData(picks)))
+        self._picks_combo.blockSignals(False)
+        for w in (self._picks_label, self._picks_combo, self._picks_browse_btn):
+            w.setEnabled(used)
+
+    def _on_picks_chosen(self, *_):
+        self._remember_picks(self._get_selected_model(), self._picks_combo.currentData())
+
+    def _browse_picks(self):
+        from Qt.QtWidgets import QFileDialog
+        path, _ = QFileDialog.getOpenFileName(
+            None, "Select the original picks", "", "STAR files (*.star)")
+        if not path:
+            return
+        if path not in self._browsed_picks:
+            self._browsed_picks.append(path)
+        self._remember_picks(self._get_selected_model(), path)
+        self._refresh_picks()
 
     # ------------------------------------------------------------------
     # Manual Tube Join
@@ -831,7 +955,6 @@ class MTFitTool(ToolInstance):
             return
 
         model_id = '#' + '.'.join(str(i) for i in model.id)
-        import tempfile
         tmp_dir = tempfile.gettempdir()
         tmp_name = os.path.basename(model.name)
         if not tmp_name.lower().endswith('.star'):
@@ -841,7 +964,7 @@ class MTFitTool(ToolInstance):
         out_dir = self._output_folder_edit.text().strip() or tmp_dir
         os.makedirs(out_dir, exist_ok=True)
         base = os.path.splitext(tmp_name)[0]
-        output_path = os.path.join(out_dir, f"{base}_joined.star")
+        output_path = os.path.join(out_dir, f"{base}{_JOINED_SUFFIX}.star")
 
         in_count = len(model.particle_ids)
 
@@ -870,6 +993,7 @@ class MTFitTool(ToolInstance):
                 opened = run(self.session, f'open "{output_path}" format star')
                 opened_model = self._first_model(opened)
                 if opened_model is not None:
+                    self._remember_picks(opened_model, self._original_picks_of(model))
                     opened_model_id = '#' + '.'.join(str(i) for i in opened_model.id)
             except Exception as e:
                 self.session.logger.warning(f"MTFit: could not auto-open joined result: {e}")
@@ -922,7 +1046,6 @@ class MTFitTool(ToolInstance):
             min_part_per_tube= self._min_part_per_tube.value(),
             neighbor_rad     = self._neighbor_rad.value(),
             twist_angle      = self._twist_angle.value(),
-            twist_template   = self._twist_template_edit.text().strip(),
             rot_smooth_factor= self._rot_smooth_factor.value(),
             rot_smooth_window= self._rot_smooth_window.value(),
         )
@@ -943,7 +1066,6 @@ class MTFitTool(ToolInstance):
         self._min_part_per_tube.setValue(p.get("min_part_per_tube", 5))
         self._neighbor_rad.setValue(p.get("neighbor_rad", 100.0))
         self._twist_angle.setValue(p.get("twist_angle", 0.0))
-        self._twist_template_edit.setText(p.get("twist_template", ""))
         self._rot_smooth_factor.setValue(p.get("rot_smooth_factor", 0.0))
         self._rot_smooth_window.setValue(p.get("rot_smooth_window", 5))
 
@@ -1011,6 +1133,14 @@ class MTFitTool(ToolInstance):
             self.session.logger.error("No particle list selected.")
             return
 
+        picks = self._picks_combo.currentData()  # None for steps that don't use them
+        if self._step_combo.currentData() == "predict" and picks is None:
+            self._status.setText("Choose the original picks for Predict (below Particle list).")
+            self.session.logger.error(
+                "MTFit: Predict copies angles from the original template-matching picks. "
+                "Choose them under 'Original picks', or use Browse… to find the file.")
+            return
+
         self._auto_save_json()
         self._status.setText("Running…")
         self._run_btn.setEnabled(False)
@@ -1027,7 +1157,6 @@ class MTFitTool(ToolInstance):
             self._run_batch_btn.setEnabled(True)
             return
 
-        import tempfile
         tmp_dir = tempfile.gettempdir()
         os.makedirs(tmp_dir, exist_ok=True)
         tmp_name = os.path.basename(model.name)
@@ -1035,9 +1164,19 @@ class MTFitTool(ToolInstance):
             tmp_name += '.star'
         tmp_star = os.path.join(tmp_dir, tmp_name)
 
+        # Picks behind the result: Fit and the pipelines start from them, others inherit them
+        result_picks = (model_id if step in ("fit", "pipeline", "pipeline_mt")
+                        else picks or self._original_picks_of(model))
+
         result = None
+        picks_star = None
         try:
             run(self.session, f'save "{tmp_star}" partlist {model_id}')
+            if picks is not None and picks.startswith('#'):
+                # Own folder, as both lists can have the same name
+                picks_star = os.path.join(tempfile.mkdtemp(prefix="mtfit_"), "original_picks.star")
+                run(self.session, f'save "{picks_star}" partlist {picks}')
+            params["template"] = picks_star or picks
 
             suffix   = _OUTPUT_SUFFIX[step]
             base     = os.path.splitext(tmp_name)[0]
@@ -1071,6 +1210,7 @@ class MTFitTool(ToolInstance):
                     opened = run(self.session, f'open "{output_path}" format star')
                     model = self._first_model(opened)
                     if model is not None:
+                        self._remember_picks(model, result_picks)
                         opened_model_id = '#' + '.'.join(str(i) for i in model.id)
                 except Exception as e:
                     self.session.logger.warning(f"MTFit: could not auto-open result: {e}")
@@ -1084,10 +1224,11 @@ class MTFitTool(ToolInstance):
                           in_particles="?", note=str(e),
                           particles=0, tubes=0, parts_per_tube="", mean_psi="", mean_tilt="")
         finally:
-            try:
-                os.remove(tmp_star)
-            except Exception:
-                pass
+            for path in (tmp_star, picks_star):
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
 
         self._run_btn.setEnabled(True)
         self._run_batch_btn.setEnabled(True)
@@ -1105,8 +1246,22 @@ class MTFitTool(ToolInstance):
         star_files = sorted(
             os.path.join(folder, f) for f in os.listdir(folder) if f.endswith(".star")
         )
+        params = self._get_params()
+        picks_files = {}
+        if params["step"] in ("predict", "twist"):
+            picks_folder = self._picks_folder_edit.text().strip() or folder
+            picks_files = {f: _find_picks_file(f, picks_folder) for f in star_files}
+            # Originals kept next to the results are templates here, not input
+            used = set(picks_files.values())
+            star_files = [f for f in star_files if f not in used]
+            missing = [os.path.basename(f) for f in star_files if picks_files[f] is None]
+            if missing:
+                self.session.logger.warning(
+                    f"MTFit: no original picks found in {picks_folder} for "
+                    f"{len(missing)} file(s): {', '.join(missing[:5])}"
+                    f"{', …' if len(missing) > 5 else ''}")
         if not star_files:
-            self.session.logger.error(f"No .star files found in: {folder}")
+            self.session.logger.error(f"No .star files to process in: {folder}")
             return
 
         self._running = True
@@ -1129,16 +1284,15 @@ class MTFitTool(ToolInstance):
         self._status.setText(f"0 / {len(star_files)}")
         self._poll_timer.start(200)
 
-        params   = self._get_params()
         out_dir  = self._output_folder_edit.text().strip() or folder
         os.makedirs(out_dir, exist_ok=True)
         threading.Thread(
             target=self._batch_worker,
-            args=(star_files, params, out_dir),
+            args=(star_files, params, out_dir, picks_files),
             daemon=True,
         ).start()
 
-    def _batch_worker(self, files, params, out_dir):
+    def _batch_worker(self, files, params, out_dir, picks_files):
         for i, filepath in enumerate(files):
             step   = params["step"]
             suffix = _OUTPUT_SUFFIX[step]
@@ -1154,7 +1308,12 @@ class MTFitTool(ToolInstance):
             except Exception:
                 in_count = "?"
 
-            returncode, stderr = _run_one(filepath, params, output_path)
+            picks = picks_files.get(filepath)
+            if step == "predict" and picks is None:
+                returncode = 1
+                stderr = f"Original picks not found: {_original_stem(filepath)}.star"
+            else:
+                returncode, stderr = _run_one(filepath, dict(params, template=picks), output_path)
 
             if returncode != 0:
                 lines = [l for l in stderr.strip().splitlines() if l.strip()]
@@ -1173,6 +1332,8 @@ class MTFitTool(ToolInstance):
                 elif low:
                     pct  = int(100 * out_p / in_count)
                     note = f"Low yield ({pct}% kept)"
+                elif step == "twist" and picks is None:
+                    note = "No original picks: tube polarity not checked"
                 else:
                     note = ""
                 result = dict(index=i, status="problematic" if prob else "good",

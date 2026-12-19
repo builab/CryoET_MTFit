@@ -13,6 +13,7 @@ This module provides functionality to:
 import numpy as np
 import pandas as pd
 from scipy.spatial import cKDTree
+from scipy.spatial.transform import Rotation, Slerp
 from typing import Dict, Any, Tuple, Optional, List
 
 # Constants
@@ -678,6 +679,92 @@ def refit_and_resample_all_tubes(
     return df_output[required_cols]
     
     
+def _euler_to_frames(angles: np.ndarray) -> Rotation:
+    """RELION Rot/Tilt/Psi (N x 3, degrees) -> particle-to-tomogram rotations."""
+    return Rotation.from_euler('ZYZ', -angles[:, ::-1], degrees=True)
+
+
+def _frames_to_euler(frames: Rotation) -> np.ndarray:
+    """Inverse of _euler_to_frames, with Tilt in [0, 180] and Rot/Psi in [-180, 180)."""
+    minus_psi, tilt, minus_rot = frames.as_euler('ZYZ', degrees=True).T
+    # as_euler gives a positive middle angle, where this convention needs -Tilt;
+    # (a, b, c) and (a+180, -b, c+180) are the same rotation
+    def wrap(a):
+        return (a + 180.0) % 360.0 - 180.0
+    return np.column_stack([wrap(-minus_rot - 180.0), tilt, wrap(-minus_psi - 180.0)])
+
+
+def _rot_ramp_per_angstrom(position: np.ndarray, rot: np.ndarray) -> float:
+    """
+    Slope of a deliberate Rot ramp along a tube (as added by Twist), else 0.
+
+    Predicted Rot also drifts a little, but continuing that drift past the end of
+    a tube is less accurate than holding Rot constant, so it must not count.
+    """
+    if len(rot) < 5 or np.ptp(position) <= 0:
+        return 0.0
+    unwrapped = np.degrees(np.unwrap(np.radians(rot)))
+    slope, offset = np.polyfit(position, unwrapped, 1)
+    change = abs(slope) * np.ptp(position)
+    residual = np.std(unwrapped - (slope * position + offset))
+    is_exact = change > 1.0 and residual < 0.01 * change   # Twist on top of Rot = 0
+    is_large = change > 45.0 and residual < 0.1 * change   # Twist on top of predicted Rot
+    return float(slope) if is_exact or is_large else 0.0
+
+
+def angles_from_reference_tube(
+    coords: np.ndarray,
+    ref_coords: np.ndarray,
+    ref_angles: np.ndarray,
+) -> np.ndarray:
+    """
+    Orient the points of a joined tube using one of the tubes it was made from.
+
+    Along the reference tube, its own orientations are interpolated. Beyond its
+    ends, the orientation at that end is carried along the curve, turning only as
+    much as the curve bends; a Twist ramp is continued.
+
+    Args:
+        coords: Joined tube points in order along the curve (N x 3).
+        ref_coords: Reference tube points (M x 3), same units.
+        ref_angles: Reference Rot/Tilt/Psi in degrees (M x 3).
+
+    Returns:
+        Rot/Tilt/Psi for each joined point (N x 3).
+    """
+    steps = np.linalg.norm(np.diff(coords, axis=0), axis=1)
+    position = np.concatenate([[0.0], np.cumsum(steps)])
+    tangents = np.gradient(coords, axis=0)
+    tangents /= np.linalg.norm(tangents, axis=1, keepdims=True)
+
+    # Where each reference point sits along the joined curve
+    _, nearest = cKDTree(coords).query(ref_coords)
+    ref_position = position[nearest] + np.sum(
+        (ref_coords - coords[nearest]) * tangents[nearest], axis=1)
+    ref_position, unique = np.unique(ref_position, return_index=True)
+    ref_angles = ref_angles[unique]
+    ref_frames = _euler_to_frames(ref_angles)
+
+    inside = np.clip(position, ref_position[0], ref_position[-1])
+    frames = Slerp(ref_position, ref_frames)(inside) if len(unique) > 1 else ref_frames[
+        np.zeros(len(coords), dtype=int)]
+
+    # Beyond the reference tube: follow the bend of the curve ...
+    end_tangents = np.column_stack([np.interp(inside, position, tangents[:, i]) for i in range(3)])
+    end_tangents /= np.linalg.norm(end_tangents, axis=1, keepdims=True)
+    axis = np.cross(end_tangents, tangents)
+    sin = np.linalg.norm(axis, axis=1)
+    angle = np.arctan2(sin, np.sum(end_tangents * tangents, axis=1))
+    outside = position != inside
+    bend = np.where((outside & (sin > 1e-9))[:, None],
+                    axis / np.maximum(sin, 1e-9)[:, None] * angle[:, None], 0.0)
+    # ... and continue the Twist ramp, if there is one
+    roll = _rot_ramp_per_angstrom(ref_position, ref_angles[:, 0]) * (position - inside)
+    frames = Rotation.from_rotvec(bend) * frames * Rotation.from_euler('Z', -roll[:, None], degrees=True)
+
+    return _frames_to_euler(frames)
+
+
 def join_two_tubes(
     df: pd.DataFrame,
     tube_id_a: int,
@@ -690,9 +777,11 @@ def join_two_tubes(
     Manually merge two tube IDs into one filament.
 
     Only the merged tube is refit/resampled into one smooth curve through both
-    original segments (rlnAngleTilt/Psi recomputed from the new curve shape,
-    rlnAngleRot reset to 0, same as an automatic Connect merge or the initial
-    Fit step). Every OTHER tube's particles are left completely untouched --
+    original segments. Its angles come from the longer of the two tubes (see
+    angles_from_reference_tube), so the whole merged tube gets one consistent
+    Rot and polarity. If that tube has no real orientation yet (rlnAngleRot all 0,
+    i.e. Predict or Twist hasn't been run), the angles follow the new curve shape
+    with rlnAngleRot = 0, as after Fit. Every OTHER tube's particles are left completely untouched --
     identical coordinates and angles -- so a downstream Predict re-run only
     needs to actually change the merged tube; re-running Predict on the whole
     file afterward is still safe, since untouched tubes' positions didn't
@@ -725,6 +814,12 @@ def join_two_tubes(
     df_merged = df.copy()
     df_merged.loc[df_merged['rlnHelicalTubeID'] == tube_id_b, 'rlnHelicalTubeID'] = tube_id_a
 
+    # The longer tube is the angle reference; tube_id_a if they are equal
+    tube_a = df[df['rlnHelicalTubeID'] == tube_id_a]
+    tube_b = df[df['rlnHelicalTubeID'] == tube_id_b]
+    reference_id, reference = (
+        (tube_id_b, tube_b) if len(tube_b) > len(tube_a) else (tube_id_a, tube_a))
+
     other_tubes = df_merged[df_merged['rlnHelicalTubeID'] != tube_id_a].copy()
     joined_tube = df_merged[df_merged['rlnHelicalTubeID'] == tube_id_a]
 
@@ -733,6 +828,21 @@ def join_two_tubes(
         raise ValueError(
             "Refit failed for the joined tube (insufficient points for the chosen polynomial order)")
     joined_df = pd.DataFrame(resampled)
+
+    coord_cols = ['rlnCoordinateX', 'rlnCoordinateY', 'rlnCoordinateZ']
+    angle_cols = ['rlnAngleRot', 'rlnAngleTilt', 'rlnAnglePsi']
+    if (len(joined_df) > 1 and all(c in reference.columns for c in angle_cols)
+            and (reference['rlnAngleRot'] != 0).any()):
+        joined_df[angle_cols] = angles_from_reference_tube(
+            joined_df[coord_cols].to_numpy(dtype=float) * angpix,
+            reference[coord_cols].to_numpy(dtype=float) * angpix,
+            reference[angle_cols].to_numpy(dtype=float),
+        )
+        print(f"  Angles of the joined tube taken from tube {reference_id} "
+              f"({len(reference)} particles, the longer one)")
+    else:
+        print(f"  Tube {reference_id} has no rlnAngleRot yet: joined tube keeps rlnAngleRot = 0. "
+              "Run Predict or Twist after joining.")
 
     for col in required_cols:
         if col not in other_tubes.columns:

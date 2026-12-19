@@ -754,6 +754,8 @@ def assign_twist_angles(
     df_out = df.copy()
     if 'rlnAngleRot' not in df_out.columns:
         df_out['rlnAngleRot'] = 0.0
+    # A STAR file with Rot = 0 everywhere is read as integers, which can't hold the ramp
+    df_out['rlnAngleRot'] = df_out['rlnAngleRot'].astype(float)
 
     print(f"\n{'='*60}")
     print("TWIST ANGLE ASSIGNMENT")
