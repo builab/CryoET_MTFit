@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import queue
 import subprocess
 import sys
@@ -29,6 +30,7 @@ _OUTPUT_SUFFIX = {
 }
 
 _JOINED_SUFFIX = "_joined"
+_NUMBER_FIELD_WIDTH = 110  # pixels; fits "10000.00"
 
 
 def _original_stem(name):
@@ -123,6 +125,8 @@ def _extract_stats(star_path):
         if isinstance(df, dict):
             df = df.get("particles", next(iter(df.values())))
         stats["particles"] = len(df)
+        names = df[TOMO_KEY].unique() if TOMO_KEY in df.columns else []
+        stats["tomo_name"] = str(names[0]) if len(names) == 1 else None
         if "rlnHelicalTubeID" in df.columns:
             stats["tubes"] = int(df["rlnHelicalTubeID"].nunique())
             if stats["tubes"] > 0:
@@ -181,6 +185,26 @@ def _save_particle_list_without_tomoname(model, save_path, key=TOMO_KEY, clean_m
     return save_path 
 
 
+def _set_tomo_name(star_path, tomo_name):
+    """Set rlnTomoName for all particles of a STAR file, which ArtiaX drops or alters on saving."""
+    import starfile
+    blocks = starfile.read(star_path, always_dict=True)
+    for df in blocks.values():
+        if "rlnCoordinateX" in getattr(df, "columns", ()):
+            df[TOMO_KEY] = tomo_name
+    starfile.write(blocks, star_path, overwrite=True)
+
+
+def _placements(model):
+    """Position and orientation of every particle of a list, to tell whether it was edited."""
+    return np.array([p.full_transform().matrix for _id, p in model.data], dtype=float)
+
+
+def _same_placements(a, b):
+    # Tolerant, as a list reopened from a file differs by rounding
+    return a is not None and b is not None and a.shape == b.shape and np.allclose(a, b, atol=0.01)
+
+
 def _default_params_json():
     """Default location of the saved parameters: the Desktop, or home if there is none."""
     from Qt.QtCore import QStandardPaths
@@ -205,6 +229,10 @@ class MTFitTool(ToolInstance):
         # particle list -> weakref to the list, or path of the file, with its original picks
         self._picks_for = weakref.WeakKeyDictionary()
         self._browsed_picks = []
+        self._undo = weakref.WeakKeyDictionary()     # joined list -> states before its joins
+        self._watched = weakref.WeakKeyDictionary()  # list in the results table -> its trigger handlers
+        self._edited = weakref.WeakSet()             # watched lists that ArtiaX reported as changed
+        self._work_dir = tempfile.mkdtemp(prefix="mtfit_")
         self._build_ui()
         self.tool_window.manage(placement=None)
 
@@ -214,12 +242,17 @@ class MTFitTool(ToolInstance):
         self._result_queue = queue.Queue()
         self._running = False
         self._results = []   # list of result dicts for CSV export
-        self._extra_model_ids = []  # models opened outside the results table (e.g. Combine)
 
     def delete(self):
         self.session.triggers.remove_handler(self._add_handler)
         self.session.triggers.remove_handler(self._remove_handler)
         self.session.triggers.remove_handler(self._selection_handler)
+        self._edit_timer.stop()
+        for model, handlers in list(self._watched.items()):
+            if not model.deleted:
+                for triggers, handler in handlers:
+                    triggers.remove_handler(handler)
+        shutil.rmtree(self._work_dir, ignore_errors=True)
         super().delete()
 
     # ------------------------------------------------------------------
@@ -468,10 +501,17 @@ class MTFitTool(ToolInstance):
         self._join_hint.setMinimumHeight(2 * self._join_hint.fontMetrics().lineSpacing())
         join_layout.addWidget(self._join_hint)
 
+        join_btn_row = QHBoxLayout()
         self._join_btn = QPushButton("Join Selected Tubes")
+        self._join_btn.setToolTip(
+            "Join the two tubes in this particle list. Nothing is written to your file until you Save.")
         self._join_btn.clicked.connect(self._join_selected_tubes)
-        join_layout.addWidget(self._join_btn)
-
+        join_btn_row.addWidget(self._join_btn, 1)
+        self._undo_btn = QPushButton("Undo Join")
+        self._undo_btn.setToolTip("Bring the particle list back to how it was before the last join")
+        self._undo_btn.clicked.connect(self._undo_join)
+        join_btn_row.addWidget(self._undo_btn)
+        join_layout.addLayout(join_btn_row)
         main_layout.addWidget(self._join_content)
 
         self._join_model = None
@@ -508,7 +548,7 @@ class MTFitTool(ToolInstance):
         # col 0 = checkbox, 1 = File, 2 = Status, 3-9 = stats / action
         self._table = QTableWidget(0, 9)
         self._table.setHorizontalHeaderLabels(
-            ["", "File", "Status", "In ✦", "Out ✦", "Tubes", "Pts/Tube", "Mean Psi°", "Open / Save / Remove"]
+            ["", "File", "Status", "In ✦", "Out ✦", "Tubes", "Pts/Tube", "Mean Psi°", "Actions"]
         )
         hh = self._table.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.Fixed)
@@ -541,6 +581,12 @@ class MTFitTool(ToolInstance):
         self._poll_timer = QTimer()
         self._poll_timer.timeout.connect(self._poll_results)
 
+        # Edits arrive as many events in a row; look at the lists once they settle
+        self._edit_timer = QTimer()
+        self._edit_timer.setSingleShot(True)
+        self._edit_timer.setInterval(300)
+        self._edit_timer.timeout.connect(self._refresh_rows)
+
         self._refresh_models()
         self._refresh_join_tubes()
         self._on_step_changed()
@@ -548,6 +594,16 @@ class MTFitTool(ToolInstance):
     # ------------------------------------------------------------------
     # Widget helpers
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _typing_only(spin):
+        """Make a spin box a plain number field: no arrows, no scrolling, same width for all."""
+        from Qt.QtWidgets import QAbstractSpinBox
+        spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        spin.wheelEvent = lambda event: event.ignore()
+        # macOS would otherwise size each field to the largest number it allows
+        spin.setFixedWidth(_NUMBER_FIELD_WIDTH)
+        return spin
 
     def _float_spin(self, lo, hi, default, step, suffix=""):
         from Qt.QtWidgets import QDoubleSpinBox
@@ -557,14 +613,14 @@ class MTFitTool(ToolInstance):
         w.setSingleStep(step)
         if suffix:
             w.setSuffix(f" {suffix}")
-        return w
+        return self._typing_only(w)
 
     def _int_spin(self, lo, hi, default):
         from Qt.QtWidgets import QSpinBox
         w = QSpinBox()
         w.setRange(lo, hi)
         w.setValue(default)
-        return w
+        return self._typing_only(w)
 
     def _browse_output_folder(self):
         from Qt.QtWidgets import QFileDialog
@@ -584,6 +640,7 @@ class MTFitTool(ToolInstance):
 
     def _on_models_changed(self, trigger_name, changes):
         self._refresh_models()
+        self._edit_timer.start()  # a list of the results table may have been closed
 
     def _on_step_changed(self):
         """Twist angle only ever reaches the CLI when Step is 'Twist only' or
@@ -613,13 +670,41 @@ class MTFitTool(ToolInstance):
             opened = opened[0] if opened else None
         return opened if opened is not None and hasattr(opened, 'id') else None
 
-    def _close_model(self, model_id):
-        if not model_id:
+    def _open_star(self, path):
+        """Open a STAR file as a particle list and return its model, or None."""
+        try:
+            return self._first_model(run(self.session, f'open "{path}" format star'))
+        finally:
+            # ArtiaX brings its options panel to the front whenever a list is opened
+            from Qt.QtCore import QTimer
+            self._bring_to_front()
+            QTimer.singleShot(0, self._bring_to_front)
+
+    def _bring_to_front(self):
+        try:
+            self.tool_window.shown = True
+        except Exception:
+            pass  # the panel was closed in the meantime
+
+    def _close_model(self, model):
+        if model is None or model.deleted:
             return
         try:
-            run(self.session, f'close {model_id}')
+            run(self.session, f'close {self._model_id_string(model)}')
         except Exception as e:
-            self.session.logger.warning(f"MTFit: could not close model {model_id}: {e}")
+            self.session.logger.warning(f"MTFit: could not close {model.name}: {e}")
+
+    def _select_model(self, model):
+        """Choose a particle list in the menu at the top of the panel."""
+        self._refresh_models()
+        index = self._model_combo.findData(self._model_id_string(model))
+        if index >= 0:
+            self._model_combo.setCurrentIndex(index)
+
+    def _confirm(self, question):
+        from Qt.QtWidgets import QMessageBox
+        yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
+        return QMessageBox.question(None, "MTFit", question, yes | no, no) == yes
 
     def _refresh_models(self):
         """Rebuild the particle list menu, keeping the current choice if it is still open."""
@@ -842,6 +927,8 @@ class MTFitTool(ToolInstance):
         tube_b = self._join_tube_b.currentData()
         ready = tube_a is not None and tube_b is not None and tube_a != tube_b
         self._join_btn.setEnabled(ready)
+        self._undo_btn.setEnabled(bool(self._undo.get(self._join_model)
+                                       if self._join_model is not None else None))
         if message is None:
             if not self._join_tube_to_pids:
                 message = ("The particle list chosen at the top has no tubes. "
@@ -960,71 +1047,99 @@ class MTFitTool(ToolInstance):
             self._update_join_state("The particle list has changed. Select the two tubes again.")
             return
 
-        model_id = '#' + '.'.join(str(i) for i in model.id)
-        tmp_dir = tempfile.gettempdir()
-        tmp_name = os.path.basename(model.name)
-        if not tmp_name.lower().endswith('.star'):
-            tmp_name += '.star'
-        tmp_star = os.path.join(tmp_dir, tmp_name)
-
-        out_dir = self._output_folder_edit.text().strip() or tmp_dir
-        os.makedirs(out_dir, exist_ok=True)
-        base = os.path.splitext(tmp_name)[0]
-        output_path = os.path.join(out_dir, f"{base}{_JOINED_SUFFIX}.star")
-
-        in_count = len(model.particle_ids)
+        # The result keeps the list's name, so input and output need their own folders
+        name = os.path.basename(model.name)
+        if not name.lower().endswith('.star'):
+            name += '.star'
+        join_dir = tempfile.mkdtemp(dir=self._work_dir)
+        before_star = os.path.join(join_dir, "before", name)
+        joined_star = os.path.join(join_dir, "joined", name)
+        os.makedirs(os.path.dirname(before_star))
+        os.makedirs(os.path.dirname(joined_star))
 
         try:
-            run(self.session, f'save "{tmp_star}" partlist {model_id}')
+            run(self.session, f'save "{before_star}" partlist {self._model_id_string(model)}')
 
-            mt_fit = os.path.join(_BUNDLE_DIR, "mt_fit.py")
-            cmd = [_chimerax_python(), mt_fit, "join", tmp_star,
+            cmd = [_chimerax_python(), os.path.join(_BUNDLE_DIR, "mt_fit.py"), "join", before_star,
                    "--tube_a", str(int(tube_a)), "--tube_b", str(int(tube_b)),
                    "--angpix", str(self._voxel_size.value()),
                    "--poly_order", str(self._poly.value()),
                    "--sample_step", str(self._sample_step.value()),
-                   "-o", output_path]
+                   "-o", joined_star]
             env = os.environ.copy()
             env["PYTHONPATH"] = _BUNDLE_DIR + os.pathsep + env.get("PYTHONPATH", "")
             proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
-
             if proc.returncode != 0:
                 lines = [l for l in proc.stderr.strip().splitlines() if l.strip()]
-                note = lines[-1] if lines else "Unknown error"
-                self.session.logger.error(f"MTFit: join failed: {note}")
+                self.session.logger.error(
+                    f"MTFit: join failed: {lines[-1] if lines else 'Unknown error'}")
                 return
 
-            opened_model_id = None
-            try:
-                opened = run(self.session, f'open "{output_path}" format star')
-                opened_model = self._first_model(opened)
-                if opened_model is not None:
-                    self._remember_picks(opened_model, self._original_picks_of(model))
-                    opened_model_id = '#' + '.'.join(str(i) for i in opened_model.id)
-            except Exception as e:
-                self.session.logger.warning(f"MTFit: could not auto-open joined result: {e}")
+            row = self._row_of(model)
+            if row is None:
+                # A list the user opened: give it a row, so that it can be saved
+                row = self._add_row(dict(
+                    status="good", path=name, output_path=None, save_path=None, note="",
+                    in_particles=len(model.particle_ids), **_extract_stats(before_star)))
+                self._track_model(row, model)
 
-            stats = _extract_stats(output_path)
-            result = dict(status="good", path=tmp_star, output_path=output_path,
-                          in_particles=in_count,
-                          note=f"Joined tubes {int(tube_a)}+{int(tube_b)}",
-                          model_id=opened_model_id, **stats)
-            self._show_results()
-            self._results.append(result)
-            row = self._table.rowCount()
-            self._table.insertRow(row)
-            self._fill_row(row, result)
+            undo = self._undo.get(model, [])
+            joined = self._replace_model(model, joined_star)
+            self._undo[joined] = undo + [dict(star=before_star, after=_placements(joined))]
+            self._update_join_state(
+                f"Joined tubes {int(tube_a)} and {int(tube_b)}. Select two more tubes, "
+                "or press Save in the results table.")
             self.session.logger.info(
-                f"MTFit: joined tubes {int(tube_a)} and {int(tube_b)} -> {output_path}")
+                f"MTFit: joined tubes {int(tube_a)} and {int(tube_b)} in {name} (not saved yet)")
         except Exception as e:
             self.session.logger.error(f"MTFit: join failed: {e}")
-        finally:
+
+    def _undo_join(self, *_):
+        """Bring the current particle list back to how it was before its last join."""
+        model = self._join_model
+        undo = self._undo.get(model) if model is not None else None
+        if not undo:
+            return
+        last = undo[-1]
+        if not _same_placements(_placements(model), last["after"]) and not self._confirm(
+                "You edited this particle list after the join. "
+                "Undoing the join also undoes those edits. Continue?"):
+            return
+        try:
+            restored = self._replace_model(model, last["star"])
+            self._undo[restored] = undo[:-1]
+            self._update_join_state("The last join was undone.")
+        except Exception as e:
+            self.session.logger.error(f"MTFit: could not undo the join: {e}")
+
+    def _replace_model(self, model, star_path):
+        """Open star_path in place of a particle list, keeping its look, row and original picks."""
+        row = self._row_of(model)
+        tomo_name = self._results[row].get("tomo_name") if row is not None else None
+        if tomo_name:
+            _set_tomo_name(star_path, tomo_name)
+
+        new = self._open_star(star_path)
+        if new is None:
+            raise RuntimeError(f"could not open {star_path}")
+        for attribute in ("color", "radius", "axes_size"):
             try:
-                os.remove(tmp_star)
+                setattr(new, attribute, getattr(model, attribute))
             except Exception:
-                pass
-            self._refresh_join_tubes()
-            self._highlight_join_selection()  # drop the finished pair's highlight
+                pass  # only the look
+
+        self._remember_picks(new, self._original_picks_of(model))
+        for other, picks in list(self._picks_for.items()):
+            if not isinstance(picks, str) and picks() is model:
+                self._picks_for[other] = weakref.ref(new)
+        if row is not None:
+            self._track_model(row, new, saved=self._results[row].get("saved"))
+
+        self._select_model(new)
+        self._close_model(model)
+        if row is not None:
+            self._update_row(row)
+        return new
 
     # ------------------------------------------------------------------
     # Batch folder + JSON
@@ -1176,6 +1291,7 @@ class MTFitTool(ToolInstance):
                         else picks or self._original_picks_of(model))
 
         result = None
+        result_model = None
         picks_star = None
         try:
             run(self.session, f'save "{tmp_star}" partlist {model_id}')
@@ -1212,18 +1328,18 @@ class MTFitTool(ToolInstance):
                     in_count = "?"
 
                 stats = _extract_stats(output_path)
-                opened_model_id = None
                 try:
-                    opened = run(self.session, f'open "{output_path}" format star')
-                    model = self._first_model(opened)
-                    if model is not None:
-                        self._remember_picks(model, result_picks)
-                        opened_model_id = '#' + '.'.join(str(i) for i in model.id)
+                    result_model = self._open_star(output_path)
+                    if result_model is not None:
+                        self._remember_picks(result_model, result_picks)
                 except Exception as e:
                     self.session.logger.warning(f"MTFit: could not auto-open result: {e}")
                 self._show_status("done")
+                # Without an output folder the file is only temporary: the first Save asks where
+                has_folder = bool(self._output_folder_edit.text().strip())
                 result = dict(status="good", path=tmp_star, output_path=output_path,
-                              in_particles=in_count, note="", model_id=opened_model_id, **stats)
+                              save_path=output_path if has_folder else None,
+                              in_particles=in_count, note="", **stats)
         except Exception as e:
             self._show_status("error — see Log")
             self.session.logger.error(f"MTFit: unexpected error in '{step}': {e}")
@@ -1239,11 +1355,9 @@ class MTFitTool(ToolInstance):
 
         self._run_btn.setEnabled(True)
         self._run_batch_btn.setEnabled(True)
-        self._show_results()
-        self._results.append(result)
-        row = self._table.rowCount()
-        self._table.insertRow(row)
-        self._fill_row(row, result)
+        row = self._add_row(result)
+        if result_model is not None:
+            self._track_model(row, result_model)
 
     # ------------------------------------------------------------------
     # Batch
@@ -1269,6 +1383,11 @@ class MTFitTool(ToolInstance):
                     f"{', …' if len(missing) > 5 else ''}")
         if not star_files:
             self.session.logger.error(f"No .star files to process in: {folder}")
+            return
+
+        if self._unsaved_rows() and not self._confirm(
+                "A new batch clears the results table, and some lists in it have unsaved "
+                "changes. They stay open, but can no longer be saved from the table. Continue?"):
             return
 
         self._running = True
@@ -1344,7 +1463,7 @@ class MTFitTool(ToolInstance):
                 else:
                     note = ""
                 result = dict(index=i, status="problematic" if prob else "good",
-                              path=filepath, output_path=output_path,
+                              path=filepath, output_path=output_path, save_path=output_path,
                               in_particles=in_count, note=note, **stats)
 
             self._result_queue.put(result)
@@ -1384,6 +1503,92 @@ class MTFitTool(ToolInstance):
     def _show_results(self):
         self._results_group.setVisible(True)
         self._position_header_checkbox()
+
+    def _add_row(self, result):
+        """Append a result to the table and return its row number."""
+        self._show_results()
+        self._results.append(result)
+        row = self._table.rowCount()
+        self._table.insertRow(row)
+        self._fill_row(row, result)
+        return row
+
+    @staticmethod
+    def _model_of(result):
+        """The open particle list of a row, or None."""
+        ref = result.get("model")
+        model = ref() if ref is not None else None
+        return model if model is not None and not model.deleted else None
+
+    def _row_of(self, model):
+        return next((i for i, r in enumerate(self._results) if self._model_of(r) is model), None)
+
+    def _track_model(self, row, model, **saved):
+        """
+        Make a particle list the open list of a row and watch it for edits.
+
+        saved: placements of the list as last saved. By default the list is unedited.
+        """
+        result = self._results[row]
+        result["model"] = weakref.ref(model)
+        result["saved"] = saved["saved"] if "saved" in saved else _placements(model)
+        if model not in self._watched:
+            list_ref = weakref.ref(model)
+
+            def on_edited(_name, _data):
+                edited = list_ref()
+                if edited is not None:
+                    self._edited.add(edited)
+                    self._edit_timer.start()
+
+            # ArtiaX reports deleting, moving a marker and moving a surface/axes separately
+            self._watched[model] = [
+                (source.triggers, source.triggers.add_handler(name, on_edited))
+                for source, name in ((model, "partlist changed"),
+                                     (model.markers, "marker moved"),
+                                     (model.collection_model, "models moved"))]
+
+    def _refresh_rows(self):
+        """Update the rows whose list was edited or closed."""
+        for row, result in enumerate(self._results):
+            if result.get("model") is None:
+                continue
+            model = self._model_of(result)
+            if model is None:
+                # Closed: the row stands for its file again
+                result["model"] = None
+                result["unsaved"] = False
+                if result.get("output_path") and os.path.exists(result["output_path"]):
+                    result.update(_extract_stats(result["output_path"]))
+                self._fill_row(row, result)
+            elif model in self._edited:
+                self._update_row(row)
+        self._edited.clear()
+        for model in [m for m in self._watched if m.deleted]:
+            del self._watched[model]
+
+    def _update_row(self, row):
+        """Show the current particles and unsaved state of a row's open list."""
+        result = self._results[row]
+        model = self._model_of(result)
+        result["unsaved"] = not _same_placements(_placements(model), result.get("saved"))
+        tubes = set()
+        for pid in model.particle_ids:
+            try:
+                tubes.add(int(round(float(model.get_particle(pid)["rlnHelicalTubeID"]))))
+            except Exception:
+                pass
+        count = len(model.particle_ids)
+        result["particles"] = count
+        result["tubes"] = len(tubes)
+        result["parts_per_tube"] = f"{count / len(tubes):.1f}" if tubes else ""
+        self._fill_row(row, result)
+
+    def _unsaved_rows(self):
+        """Rows whose open list has unsaved edits, including ones made a moment ago."""
+        self._edited.update(m for m in map(self._model_of, self._results) if m is not None)
+        self._refresh_rows()
+        return [i for i, r in enumerate(self._results) if r.get("unsaved")]
 
     def _position_header_checkbox(self):
         """Centre the select-all checkbox inside the first header section."""
@@ -1438,8 +1643,13 @@ class MTFitTool(ToolInstance):
             label = "⏳ Running"
             color = None
 
-        # col 0: checkbox (only for rows with output)
-        if status in ("good", "problematic") and result.get("output_path"):
+        has_list = status in ("good", "problematic") and bool(
+            result.get("output_path") or self._model_of(result))
+
+        # col 0: checkbox (only for rows with output); kept when the row is updated
+        if has_list and self._table.cellWidget(i, 0) is not None:
+            pass
+        elif has_list:
             cb_widget = QWidget()
             cb_layout = QHBoxLayout(cb_widget)
             cb_layout.setContentsMargins(4, 0, 4, 0)
@@ -1455,6 +1665,9 @@ class MTFitTool(ToolInstance):
         # cols 1-7: text data
         display_name = (os.path.basename(result["output_path"])
                         if result.get("output_path") else os.path.basename(result["path"]))
+        if result.get("unsaved"):
+            label = "● Unsaved"
+            color = QColor(255, 235, 170)
         vals = [
             display_name,
             label,
@@ -1471,120 +1684,154 @@ class MTFitTool(ToolInstance):
             self._table.setItem(i, col, item)
             if color:
                 item.setBackground(color)
+        self._table.item(i, 1).setToolTip(display_name)  # the column can be narrow
 
-        # col 8: Open / Save buttons
-        if status in ("good", "problematic") and result.get("output_path"):
-            path = result["output_path"]
+        # col 8: action buttons
+        if has_list and self._table.cellWidget(i, 8) is None:
             cell = QWidget()
             cell_layout = QHBoxLayout(cell)
             cell_layout.setContentsMargins(2, 2, 2, 2)
             cell_layout.setSpacing(3)
-
-            open_btn = QPushButton("Open")
-            open_btn.setFixedWidth(48)
-            open_btn.clicked.connect(lambda _c, p=path, row=i: self._open_row(row, p))
-
-            save_btn = QPushButton("Save")
-            save_btn.setFixedWidth(44)
-            save_btn.setToolTip(
-                "Save the currently-open ChimeraX model back to this file "
-                "(use after manual edits). If no model is open, copies the "
-                "output file to the Output folder.")
-            save_btn.clicked.connect(lambda _c, p=path, row=i: self._save_row(row, p))
-
-            remove_btn = QPushButton("✕")
-            remove_btn.setFixedWidth(24)
-            remove_btn.setToolTip(
-                "Close this row's model in ChimeraX (does not delete the output file)")
-            remove_btn.clicked.connect(lambda _c, row=i: self._remove_row(row))
-
-            cell_layout.addWidget(open_btn)
-            cell_layout.addWidget(save_btn)
-            cell_layout.addWidget(remove_btn)
+            for text, width, tip, action in (
+                ("Open", 48, "Open this particle list and choose it at the top of the panel",
+                 self._open_row),
+                ("Save", 44, "Save your edits to this row's file, replacing it without asking.\n"
+                             "Asks where to save only if there is no file yet.", self._save_row),
+                ("As…", 36, "Save As: save to another file, which this row then uses",
+                 self._save_row_as),
+                ("✕", 24, "Close this row's list in ChimeraX (does not delete the file)",
+                 self._remove_row),
+            ):
+                button = QPushButton(text)
+                button.setFixedWidth(width)
+                button.setToolTip(tip)
+                button.clicked.connect(lambda _c, row=i, act=action: act(row))
+                cell_layout.addWidget(button)
             self._table.setCellWidget(i, 8, cell)
             self._sync_header_checkbox()
 
-    def _open_row(self, row, path):
-        try:
-            opened = run(self.session, f'open "{path}" format star')
-            model = self._first_model(opened)
-            if model is not None:
-                self._results[row]["model_id"] = '#' + '.'.join(str(i) for i in model.id)
-        except Exception as e:
-            self.session.logger.warning(f"MTFit: could not open {path}: {e}")
+    def _open_row(self, row):
+        """Open a row's list, or go to it if it is already open."""
+        result = self._results[row]
+        model = self._model_of(result)
+        if model is None:
+            path = result["output_path"]
+            try:
+                model = self._open_star(path)
+            except Exception as e:
+                self.session.logger.warning(f"MTFit: could not open {path}: {e}")
+            if model is None:
+                return
+            self._track_model(row, model)
+        self._select_model(model)
 
     def _remove_row(self, row):
-        model_id = self._results[row].get("model_id")
-        if not model_id:
+        model = self._model_of(self._results[row])
+        if model is None:
             self.session.logger.info("MTFit: nothing open for this row.")
             return
-        self._close_model(model_id)
-        self._results[row]["model_id"] = None
-
-    def _save_row(self, row, output_path):
-        """Save this row's own tracked ChimeraX model to a user-chosen location."""
-        from Qt.QtWidgets import QFileDialog
-        basename = os.path.basename(output_path)
-
-        default_dir = self._output_folder_edit.text().strip() or os.path.expanduser("~")
-        save_path, _ = QFileDialog.getSaveFileName(
-            None, "Save particle list as", os.path.join(default_dir, basename),
-            "STAR files (*.star)"
-        )
-        if not save_path:
+        if row in self._unsaved_rows() and not self._confirm(
+                f"{model.name} has unsaved changes. Close it and lose them?"):
             return
+        self._close_model(model)
+        self._refresh_rows()
 
-        # Use the model this specific row opened — not a name-based search, since
-        # MTFit reuses the same output filename across re-runs of the same input,
-        # so multiple rows can have same-named models open simultaneously and a
-        # name search would silently grab the wrong (e.g. stale) one.
-        model_id = self._results[row].get("model_id")
-        model = next((m for m in self.session.models
-                      if '#' + '.'.join(str(i) for i in m.id) == model_id), None) if model_id else None
+    def _save_row(self, row):
+        """Save a row's edits to its own file. Returns False if nothing could be saved."""
+        unsaved = row in self._unsaved_rows()
+        path = self._results[row].get("save_path")
+        if not path:
+            return self._save_row_as(row)
+        if not unsaved and os.path.exists(path):
+            self._show_status(f"{os.path.basename(path)} is already saved")
+            return True
+        return self._write_row(row, path)
 
-        # Debug for rlnTomoName problem with ArtiaX
+    def _save_row_as(self, row):
+        from Qt.QtWidgets import QFileDialog
+        result = self._results[row]
+        name = os.path.basename(result.get("output_path") or result["path"])
+        folder = (os.path.dirname(result.get("save_path") or "")
+                  or self._output_folder_edit.text().strip() or os.path.expanduser("~"))
+        path, _ = QFileDialog.getSaveFileName(
+            None, "Save particle list as", os.path.join(folder, name), "STAR files (*.star)")
+        return self._write_row(row, path) if path else False
+
+    def _write_row(self, row, path):
+        """Write a row's list to a file, which becomes the row's file."""
+        result = self._results[row]
+        model = self._model_of(result)
+        # Write next to the target and swap, so that a failed save can't damage the old file
+        part = os.path.join(os.path.dirname(os.path.abspath(path)),
+                            f".mtfit_saving_{os.path.basename(path)}")
         try:
-            out = _save_particle_list_without_tomoname(model, save_path)
-            self.session.logger.info(f"MTFIT: Saved {out} without rlnTomoName")
+            if model is not None:
+                _save_particle_list_without_tomoname(model, part)
+                if result.get("tomo_name"):
+                    _set_tomo_name(part, result["tomo_name"])
+            elif result.get("output_path") and os.path.exists(result["output_path"]):
+                shutil.copyfile(result["output_path"], part)
+            else:
+                self.session.logger.error("MTFit: this list is closed and has no file to save.")
+                return False
+            os.replace(part, path)
         except Exception as e:
-            self.session.logger.error(f"Save failed: {e}")
-            
-        #if model is not None:
-        #    run(self.session, f'save "{save_path}" partlist {model_id}') 
-        #elif os.path.exists(output_path):
-        #    import shutil
-        #    shutil.copy2(output_path, save_path)
-        #else:
-        #    self.session.logger.warning("MTFit: output file not found — open it first.")
-        #    return
-        #self.session.logger.info(f"MTFit: saved to {save_path}")
+            self.session.logger.error(f"MTFit: could not save {path}: {e}")
+            return False
+        finally:
+            if os.path.exists(part):
+                os.remove(part)
+
+        result.update(_extract_stats(path), output_path=path, save_path=path, unsaved=False)
+        if model is not None:
+            result["saved"] = _placements(model)
+        self._fill_row(row, result)
+        self._show_status(f"saved {os.path.basename(path)}")
+        self.session.logger.info(f"MTFit: saved {path}")
+        return True
 
     def _clear_results(self):
-        for r in self._results:
-            self._close_model(r.get("model_id"))
-        for model_id in self._extra_model_ids:
-            self._close_model(model_id)
-        self._extra_model_ids = []
+        if self._unsaved_rows() and not self._confirm(
+                "Some particle lists have unsaved changes. Close them and lose the changes?"):
+            return
+        models = [self._model_of(r) for r in self._results]
         self._results = []
         self._table.setRowCount(0)
+        for model in models:
+            self._close_model(model)
         self._sync_header_checkbox()
         self._auto_csv_lbl.setText("")
 
     def _combine_selected(self):
         """Combine the checked output STAR files into one file."""
-        from Qt.QtWidgets import QCheckBox, QFileDialog
+        from Qt.QtWidgets import QCheckBox, QFileDialog, QMessageBox
 
-        checked_paths = []
+        checked_rows = []
         for row in range(self._table.rowCount()):
             cb_widget = self._table.cellWidget(row, 0)
             if cb_widget is None:
                 continue
             cb = cb_widget.findChild(QCheckBox)
             if cb is not None and cb.isChecked():
-                result = self._results[row]
-                path = result.get("output_path")
-                if path and os.path.exists(path):
-                    checked_paths.append(path)
+                checked_rows.append(row)
+
+        # Combine reads the files, so edits that aren't saved would be left out
+        unsaved = [r for r in self._unsaved_rows() if r in checked_rows]
+        if unsaved:
+            names = "\n".join(self._table.item(r, 1).text() for r in unsaved)
+            button = QMessageBox.StandardButton
+            answer = QMessageBox.question(
+                None, "MTFit",
+                f"These lists have unsaved changes:\n{names}\n\n"
+                "Save them before combining? No leaves the changes out.",
+                button.Yes | button.No | button.Cancel, button.Yes)
+            if answer == button.Cancel:
+                return
+            if answer == button.Yes and not all([self._save_row(r) for r in unsaved]):
+                return
+
+        paths = [self._results[r].get("output_path") for r in checked_rows]
+        checked_paths = [p for p in paths if p and os.path.exists(p)]
 
         if not checked_paths:
             self.session.logger.warning("MTFit: no rows checked for combining.")
@@ -1604,11 +1851,6 @@ class MTFitTool(ToolInstance):
             self.session.logger.info(
                 f"MTFit: combined {len(checked_paths)} files → {out_path}"
             )
-            # Debug for rlnTomoName problem with ArtiaX
-            #opened = run(self.session, f'open "{out_path}" format star')
-            #model = self._first_model(opened)
-            #if model is not None:
-            #    self._extra_model_ids.append('#' + '.'.join(str(i) for i in model.id))
         except Exception as e:
             self.session.logger.error(f"MTFit: combine failed: {e}")
 
