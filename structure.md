@@ -9,7 +9,7 @@ CryoET_MTFit/
 │   └── CCDC146C_001_particles.star     # Template matching file
 ├── ChimeraX-MTFit/src/  # ChimeraX plugin; the only copy of the processing code
 │   ├── mt_fit.py       # fit, clean, connect, predict, twist, sort, pipelines
-│   └── utils/          # fit, clean, connect, predict, sort, io, scoring
+│   └── utils/          # fit, clean, connect, predict, plot, sort, io, scoring
 ├── utils/
 │   ├── __init__.py     # Redirects to ChimeraX-MTFit/src/utils
 │   └── view.py      	# Visualize star file

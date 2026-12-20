@@ -68,7 +68,9 @@ v.0.9.13
  
 v.1.0.2 ChimeraX version (not commandline)
 - Robust fitting for cilia/centriole case
-- Directionality still flipped in the case of Twist (To fix later)
+- Directionality in the case of Twist: Psi now follows the original picks, and all tubes twist the same way
+
+TODO: Direction of 14-PF microtubules. Only 13-PF templates are used, so the predicted direction can be wrong for 14-PF.
 
 TODO: Add microtubule twist for predict.
 TODO: Add fitting mod based on either selected particles in ArtiaX or Add points and Fit. 
