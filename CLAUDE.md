@@ -22,7 +22,8 @@ Code layout:
 - `ChimeraX-MTFit/src/tool.py` — the GUI (ToolInstance, Qt panel)
 - `ChimeraX-MTFit/src/mt_fit.py` — CLI entry point, one subcommand per step
 - `ChimeraX-MTFit/src/utils/` — core logic (`fit.py`, `clean.py`, `connect.py`,
-  `predict.py`, `sort.py`, `io.py`)
+  `predict.py`, `sort.py`, `io.py`, and `plot.py` for the `*_angles.png` diagnostic
+  that Batch saves for each file after Predict)
 - `ChimeraX-MTFit/src/__init__.py` — bundle entry point, auto-installs deps
 
 ## Data model & flow

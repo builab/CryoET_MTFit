@@ -30,6 +30,7 @@ _OUTPUT_SUFFIX = {
 }
 
 _JOINED_SUFFIX = "_joined"
+_PLOTTED_STEPS = ("predict", "pipeline")  # batch steps that get a plot of the angles
 _NUMBER_FIELD_WIDTH = 110  # pixels; fits "10000.00"
 
 
@@ -70,8 +71,12 @@ def _chimerax_python():
     return sys.executable
 
 
-def _run_one(filepath, params, output_path):
-    """Run mt_fit.py on a single file. Returns (returncode, stderr)."""
+def _run_one(filepath, params, output_path, plot_path=None):
+    """
+    Run mt_fit.py on a single file. Returns (returncode, stderr).
+
+    plot_path: where to write the plot of the predicted angles (steps with Predict only).
+    """
     step = params["step"]
     mt_fit = os.path.join(_BUNDLE_DIR, "mt_fit.py")
     cmd = [_chimerax_python(), mt_fit, step, filepath,
@@ -98,6 +103,8 @@ def _run_one(filepath, params, output_path):
         cmd += ["--template",     filepath if step == "pipeline" else params["template"],
                 "--neighbor_rad", str(params["neighbor_rad"]),
                 "--rot_smooth_window", str(params["rot_window"])]
+        if plot_path:
+            cmd += ["--plot", plot_path]
     if step == "twist":
         cmd += ["--twist_angle", str(params["twist_angle"])]
         if params.get("template"):
@@ -1368,6 +1375,7 @@ class MTFitTool(ToolInstance):
         )
         params = self._get_params()
         picks_files = {}
+        self._batch_step = params["step"]
         if params["step"] in ("predict", "twist"):
             picks_folder = self._picks_folder_edit.text().strip() or folder
             picks_files = {f: _find_picks_file(f, picks_folder) for f in star_files}
@@ -1423,6 +1431,11 @@ class MTFitTool(ToolInstance):
             suffix = _OUTPUT_SUFFIX[step]
             base   = os.path.splitext(os.path.basename(filepath))[0]
             output_path = os.path.join(out_dir, f"{base}{suffix}.star")
+            plot_path = None
+            if step in _PLOTTED_STEPS:
+                plot_path = os.path.join(out_dir, f"{base}{suffix}_angles.png")
+                if os.path.exists(plot_path):
+                    os.remove(plot_path)  # never leave an old plot beside a new result
 
             try:
                 import starfile
@@ -1438,7 +1451,8 @@ class MTFitTool(ToolInstance):
                 returncode = 1
                 stderr = f"Original picks not found: {_original_stem(filepath)}.star"
             else:
-                returncode, stderr = _run_one(filepath, dict(params, template=picks), output_path)
+                returncode, stderr = _run_one(
+                    filepath, dict(params, template=picks), output_path, plot_path)
 
             if returncode != 0:
                 lines = [l for l in stderr.strip().splitlines() if l.strip()]
@@ -1459,6 +1473,9 @@ class MTFitTool(ToolInstance):
                     note = f"Low yield ({pct}% kept)"
                 elif step == "twist" and picks is None:
                     note = "No original picks: tube directions not set"
+                elif plot_path and not os.path.exists(plot_path):
+                    lines = [l for l in stderr.splitlines() if l.startswith("Angle plot")]
+                    note = lines[-1] if lines else "Angle plot not made"
                 else:
                     note = ""
                 result = dict(index=i, status="problematic" if prob else "good",
@@ -1485,6 +1502,13 @@ class MTFitTool(ToolInstance):
                 prob = sum(1 for r in self._results
                            if r.get("status") in ("problematic", "failed"))
                 self._run_batch_btn.setText("Run Batch")
+                plots = [p for r in self._results if r.get("output_path")
+                         for p in [os.path.splitext(r["output_path"])[0] + "_angles.png"]
+                         if self._batch_step in _PLOTTED_STEPS and os.path.exists(p)]
+                if plots:
+                    self.session.logger.info(
+                        f"MTFit: saved {len(plots)} angle plot(s) (*_angles.png) in "
+                        f"{os.path.dirname(plots[0])}")
                 self._show_status(f"batch done — {good} good, {prob} problematic")
                 self._auto_save_csv()
                 break

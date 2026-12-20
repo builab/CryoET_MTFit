@@ -208,6 +208,9 @@ def add_predict_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--rot_smooth_window', type=int, default=DEFAULT_ROT_WINDOW,
                        help='Width of the window for fitting Rot along the tube, in particles '
                             f'(default: {DEFAULT_ROT_WINDOW})')
+    parser.add_argument('--plot', type=str, default=None, metavar='PNG',
+                       help='Also write a diagnostic plot of Psi and Rot along each tube '
+                            '(needs --template)')
     # No longer used: Rot is always fitted smoothly. Accepted so that old scripts still run.
     parser.add_argument('--rot_smooth_factor', type=float, default=None, help=argparse.SUPPRESS)
           
@@ -491,6 +494,25 @@ def run_prediction(df_input: pd.DataFrame, df_template: pd.DataFrame,
     
     return df_all
 
+def save_angle_plot(df_predicted: pd.DataFrame, df_template: pd.DataFrame,
+                    args: argparse.Namespace) -> None:
+    """Write the diagnostic plot asked for with --plot. A failure only gives a warning."""
+    if not args.plot:
+        return
+    try:
+        if df_template is None:
+            raise ValueError("it needs the original picks (--template)")
+        from utils.plot import plot_predicted_angles
+        name = os.path.splitext(os.path.basename(args.input))[0]
+        plot_predicted_angles(
+            df_predicted, df_template, args.angpix, args.plot, f'{name}: predicted angles',
+            args.neighbor_rad, args.lcc_keep_percentage)
+        print_info(f"Angle plot saved to: {args.plot}")
+    except Exception as e:
+        # On stderr, where the batch looks for it: the prediction itself is fine
+        print(f"Angle plot not made: {e}", file=sys.stderr)
+
+
 def run_sort(df_input: pd.DataFrame, args: argparse.Namespace) -> pd.DataFrame:
     """
     Predict angles based on template matching.
@@ -615,7 +637,8 @@ def cmd_predict(args: argparse.Namespace) -> None:
                    "The template has rlnAngleRot = 0 for every particle, so it is a fitted or "
                    "connected list. Use the original template-matching picks as the template.")
         
-        df_predicted = run_prediction(df_input, df_template, args)
+        df_predicted = sort_tubes_by_length(run_prediction(df_input, df_template, args))
+        save_angle_plot(df_predicted, df_template, args)
         
         save_output_or_exit(df_predicted, output_file)
             
@@ -734,6 +757,7 @@ def cmd_pipeline(args: argparse.Namespace) -> None:
             df_template = read_star(args.template)
         
         df_final = run_prediction(df_connected, df_template, args, step_num=4)
+        save_angle_plot(df_final, df_template, args)
         
         # Save output
         if not df_final.empty:
