@@ -476,48 +476,76 @@ def _translate(cilia, strays, found):
 
 # ----------------------------- Plot -----------------------------
 
-def plot_cross_sections(sections, output_png, title='', note=''):
+def fit_ellipse(x, y):
+    """Least-squares ellipse through points, as a dict with center, axes and angle (radians)."""
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    if len(x) < 5:
+        raise ValueError("Not enough points to fit an ellipse")
+    mx, my = x.mean(), y.mean()
+    scale = max(np.ptp(x), np.ptp(y))
+    u, v = (x - mx) / scale, (y - my) / scale
+    (A, B, C, D, E), *_ = np.linalg.lstsq(
+        np.column_stack([u**2, u * v, v**2, u, v]), -np.ones_like(u), rcond=None)
+    if B**2 - 4 * A * C >= 0:
+        raise ValueError("The points don't lie on an ellipse")
+    center = np.linalg.solve([[2 * A, B], [B, 2 * C]], [-D, -E])
+    level = A * center[0]**2 + B * center[0] * center[1] + C * center[1]**2 - 1
+    values, vectors = np.linalg.eigh([[A, B / 2], [B / 2, C]])
+    if np.any(level / values <= 0):
+        raise ValueError("The points don't lie on an ellipse")
+    axes = np.sqrt(level / values) * scale
+    return {'x': mx + center[0] * scale, 'y': my + center[1] * scale,
+            'a': axes[0], 'b': axes[1], 'angle': np.arctan2(vectors[1, 0], vectors[0, 0])}
+
+
+def _ellipse_points(ellipse, num_points=200):
+    t = np.linspace(0, 2 * np.pi, num_points)
+    u, v = ellipse['a'] * np.cos(t), ellipse['b'] * np.sin(t)
+    c, s = np.cos(ellipse['angle']), np.sin(ellipse['angle'])
+    return ellipse['x'] + u * c - v * s, ellipse['y'] + u * s + v * c
+
+
+def plot_cross_sections(sections, output_png, title=''):
     """
-    Draw each cilium as seen when looking along the direction the particles point.
+    Plot the tubes of each cilium with the fitted ellipse, one panel per cilium.
 
     Args:
-        sections: One cross-section per cilium, with the number to show in 'label'.
+        sections: One cross-section per cilium, in order around it, with columns x, y
+            (Angstrom), label (text) and number (for the color).
     """
     # Draw without a display or the state that pyplot shares with ChimeraX
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
 
-    n = max(1, len(sections))
-    figure = Figure(figsize=(4.6 * n, 5.4), dpi=110, facecolor='white')
+    figure = Figure(figsize=(10 * len(sections), 8.5), dpi=150, facecolor='white',
+                    layout='constrained')
     FigureCanvasAgg(figure)
-    reach = max([100.0] + [float(np.abs(s[['x', 'y']] - s[['x', 'y']].mean()).to_numpy().max()) / 10
-                           for s in sections]) * 1.25
-    for i, section in enumerate(sections):
-        ax = figure.add_axes([(i + 0.15) / n, 0.13, 0.80 / n, 0.80 * 4.6 / 5.4])
-        places = section.groupby('label')[['x', 'y']].mean().sort_index()
-        xy = ((places - places.mean()) / 10).to_numpy()
-        ring = np.vstack([xy, xy[:1]])
-        ax.plot(ring[:, 0], ring[:, 1], color='#bbbbbb', linewidth=1.5, zorder=1)
-        for (x, y), label in zip(xy, places.index):
-            first = label % IDS_PER_CILIUM == 1 and section.attrs.get('sorted', True)
-            ax.scatter([x], [y], s=430, color='#257de0' if first else 'white',
-                       edgecolors='#257de0', linewidths=1.8, zorder=2)
-            ax.text(x, y, str(label), ha='center', va='center', fontsize=10, fontweight='bold',
-                    color='white' if first else '#191919', zorder=3)
-        ax.set_xlim(-reach, reach)
-        ax.set_ylim(-reach, reach)
-        ax.set_aspect('equal')
-        ax.set_title(section.attrs.get('title', ''), fontsize=10, color='#191919', loc='left')
-        ax.set_xlabel('nm', fontsize=8.5, color='#666666')
-        ax.tick_params(labelsize=8, colors='#666666')
-        ax.grid(color='#eeeeee', linewidth=0.7)
-        ax.set_axisbelow(True)
-        for side in ax.spines.values():
-            side.set_color('#bbbbbb')
-    left = 0.12 / (4.6 * n)
-    size = min(12.0, 4.4 * n * 72 / (0.62 * max(len(title), 1)))
-    figure.text(left, 0.955, title, fontsize=size, fontweight='bold', color='#191919')
-    figure.text(left, 0.02, note, fontsize=8, color='#666666')
+    figure.suptitle(title, fontsize=12)
+    for ax, section in zip(np.ravel(figure.subplots(1, len(sections))), sections):
+        x, y = section['x'].to_numpy() / 10, section['y'].to_numpy() / 10
+        points = ax.scatter(x, y, c=section['number'], cmap='viridis', s=100,
+                            edgecolors='k', zorder=3)
+        ax.plot(np.append(x, x[0]), np.append(y, y[0]), 'k-', alpha=0.5, zorder=1)
+        for px, py, label in zip(x, y, section['label']):
+            ax.annotate(label, (px, py), textcoords='offset points', xytext=(0, 10),
+                        ha='center', fontsize=11, zorder=4)
+        try:
+            ellipse = fit_ellipse(x, y)
+            ax.plot(*_ellipse_points(ellipse), 'r--', label='Fitted Ellipse', linewidth=2, zorder=2)
+            long, short = max(ellipse['a'], ellipse['b']), min(ellipse['a'], ellipse['b'])
+            ax.text(ellipse['x'], ellipse['y'], f"Distortion: {long / short:.2f}", fontsize=10,
+                    ha='center', va='center',
+                    bbox=dict(boxstyle='round', facecolor='white', alpha=0.8))
+            ax.legend(loc='upper right')
+        except (ValueError, np.linalg.LinAlgError):
+            pass  # too few tubes for an ellipse: show the positions alone
+        ax.set_xlabel('X (nm)', fontsize=12)
+        ax.set_ylabel('Y (nm)', fontsize=12)
+        ax.set_title(section.attrs.get('title', ''), fontsize=14)
+        ax.grid(True, alpha=0.3)
+        ax.set_aspect('equal', adjustable='datalim')
+        ax.margins(0.1)
+        figure.colorbar(points, ax=ax, label='Tube ID', ticks=sorted(section['number']))
     figure.savefig(output_png)
 
 
@@ -539,20 +567,25 @@ def _finish(df, cilia, strays, sections, keep_strays, method, export_json, out_p
     status = NEEDS_MANUAL if problem else SORTED
     if export_json:
         write_grouping(export_json, df, cilia, strays, method, status, note)
-    if out_png:
+    if out_png and sections:
+        plotted = []
         for number, (cilium, section) in enumerate(zip(cilia, sections), 1):
+            doublets = dict(zip(cilium['tubes'], cilium['doublet_order']))
+            section['doublet'] = [doublets[t] for t in section.index]
+            # The pieces of a broken doublet make one point
+            points = section.groupby('doublet')[['x', 'y']].mean().sort_index()
             if problem:
-                section['label'] = section.index
-                section.attrs['sorted'] = False
+                tubes = [sorted(section.index[section['doublet'] == d]) for d in points.index]
+                points['number'] = [t[0] for t in tubes]
+                points['label'] = ['/'.join(map(str, t)) for t in tubes]
             else:
-                doublets = dict(zip(cilium['tubes'], cilium['doublet_order']))
-                section['label'] = [(number - 1) * IDS_PER_CILIUM + doublets[t] for t in section.index]
-            section.attrs['title'] = f"Cilium {number}: {counts[number - 1]} doublets"
-        if sections:
-            plot_cross_sections(
-                sections, out_png, title,
-                'Not sorted: tube IDs are unchanged' if problem
-                else 'Looking along the direction of the particles')
+                points['number'] = (number - 1) * IDS_PER_CILIUM + points.index
+                points['label'] = points['number'].astype(str)
+            points.attrs['title'] = (
+                f"Cilium {number}: Tube Positions and Ellipse Fit"
+                + (" (not sorted, tube IDs unchanged)" if problem else ""))
+            plotted.append(points)
+        plot_cross_sections(plotted, out_png, title)
     print(f"[sort] {note}")
     if problem:
         return df
