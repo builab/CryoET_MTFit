@@ -104,8 +104,8 @@ def _run_one(filepath, params, output_path):
             cmd += ["--template", params["template"],
                     "--neighbor_rad", str(params["neighbor_rad"])]
     if step == "pipeline_mt":
-        # Starts from the raw picks, so the input file is already its own
-        # polarity reference -- no separate template field needed here.
+        # Starts from the raw picks, so the input file itself says which way
+        # the tubes point -- no separate template field needed here.
         cmd += ["--twist_angle", str(params["twist_angle"]),
                 "--template", filepath,
                 "--neighbor_rad", str(params["neighbor_rad"])]
@@ -295,7 +295,7 @@ class MTFitTool(ToolInstance):
         self._picks_label.setToolTip(
             "The template-matching particle list that the tubes were fitted from.\n"
             "Fit and Connect set rlnAngleRot to 0; Predict copies the real angles back\n"
-            "from these picks. Twist uses them only for the polarity of each tube.\n"
+            "from these picks. Twist uses them for the direction of each tube (Psi and Tilt).\n"
             "Full pipelines start from the original picks, so they don't need this.")
         picks_row.addWidget(self._picks_label)
         self._picks_combo = QComboBox()
@@ -652,7 +652,10 @@ class MTFitTool(ToolInstance):
 
         if uses_twist:
             self._twist_angle.setToolTip(
-                "Degrees added to rlnAngleRot per particle along each tube."
+                "Degrees added to rlnAngleRot per particle along each tube, in the\n"
+                "direction the particles point. That direction is predicted from the\n"
+                "original picks. With a 13-PF template it can be wrong for 14-PF\n"
+                "microtubules."
             )
         else:
             self._twist_angle.setToolTip(
@@ -786,7 +789,7 @@ class MTFitTool(ToolInstance):
         self._picks_combo.clear()
         self._picks_combo.addItem(
             {"predict": "Select the original picks…",
-             "twist": "None (optional, for tube polarity)",
+             "twist": "None (tube directions stay as they are)",
              "pipeline": "Not needed: uses the particle list above",
              "pipeline_mt": "Not needed: uses the particle list above"}.get(
                  step, "Not needed for this step"), userData=None)
@@ -1455,7 +1458,7 @@ class MTFitTool(ToolInstance):
                     pct  = int(100 * out_p / in_count)
                     note = f"Low yield ({pct}% kept)"
                 elif step == "twist" and picks is None:
-                    note = "No original picks: tube polarity not checked"
+                    note = "No original picks: tube directions not set"
                 else:
                     note = ""
                 result = dict(index=i, status="problematic" if prob else "good",

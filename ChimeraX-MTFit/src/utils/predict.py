@@ -328,49 +328,75 @@ def predict_angles(
     return df_output
 
 
-def assign_twist_angles(
-    df: pd.DataFrame,
-    twist_angle: float,
-    polarity_flips: Optional[Dict[int, int]] = None,
+def orient_tubes(
+    df_input: pd.DataFrame,
+    df_picks: pd.DataFrame,
+    angpix: float,
+    neighbor_radius: float = DEFAULT_MAPPING_RADIUS,
+    lcc_keep_percent: float = DEFAULT_LCC_KEEP_PERCENT,
 ) -> pd.DataFrame:
     """
-    Add a fixed angular increment per particle along each tube to the existing rlnAngleRot.
+    Point every tube the way the original picks say, with Tilt/Psi along its line.
 
-    rlnAnglePsi/rlnAngleTilt encode the filament's actual local tangent direction
-    (see fit.py's resample(): Psi = tangent azimuth, Tilt = tangent elevation) --
-    they describe where the tube physically points, not a roll around its own
-    axis. rlnAngleRot, applied before Tilt/Psi in RELION's ZYZ convention, is the
-    roll around the particle's own axis before it gets reoriented to point along
-    the tangent -- that's the correct target for modeling real protofilament-to-
-    protofilament twist. Incrementing Psi instead (an earlier version of this
-    function did) rotates the apparent tube direction itself, and since the
-    increment accumulates particle after particle, the misalignment from the
-    true geometric path compounds down the tube, producing an increasingly
-    curled/kinked result instead of a clean twist.
+    For microtubules, where Rot of single picks means little but their direction is
+    still useful. The direction is a prediction, not a certainty: with a 13-PF
+    template it is expected to be right for 13-PF microtubules, but it can be wrong
+    for 14-PF ones, even if the picks agree. That has to be settled later.
 
-    Particles within each tube are ordered by projection onto the tube's principal axis
-    (first PCA component). Particle i gets rlnAngleRot += i * twist_angle degrees, on top
-    of whatever Rot was already assigned (e.g. by the predict step, from matched template
-    particles' actual orientation). If rlnAngleRot is not present, it is initialized to 0
-    before the twist increment is applied. Only rlnAngleRot is modified; other columns
-    are left unchanged.
+    rlnAngleRot is kept, unless a tube is turned around: its Rot then described the
+    opposite direction and is reset to 0.
+    """
+    validate_dataframe(df_input, COORD_COLUMNS + ['rlnHelicalTubeID'])
+    validate_dataframe(df_picks, COORD_COLUMNS + ANGLE_COLUMNS)
+    df_output = df_input.reset_index(drop=True)
+    for column in ANGLE_COLUMNS:
+        df_output[column] = df_output[column].astype(float) if column in df_output else 0.0
 
-    PCA's principal axis has an inherent sign ambiguity (SVD can return either
-    direction) with no connection to the tube's real biological polarity, so
-    without correction two tubes with the same real-world orientation can get
-    opposite ramp directions purely by numerical coincidence. To keep the
-    ordering at least consistent tube-to-tube, the axis sign is anchored to
-    match the tube's own existing row order (i.e. whatever consistent walk
-    Fit/Connect/Predict's own resampling already established), rather than
-    left to whatever SVD happens to return.
+    print(f"\n{'='*60}")
+    print("TUBE DIRECTION FROM THE PICKS")
+    print(f"{'='*60}")
+    directions = tube_directions(
+        match_picks_to_tubes(df_output, df_picks, angpix, neighbor_radius, lcc_keep_percent))
 
-    That anchoring alone only guarantees self-consistency within each tube --
-    not that the ramp is applied with the same real-world handedness across
-    different tubes, since row order has no inherent connection to true
-    plus/minus-end polarity either. If `polarity_flips` is given (see
-    tube_directions(), from the original template-matching picks), each tube's increment is multiplied by its flip
-    (+1 or -1) so the twist stays consistently handed relative to each
-    tube's real polarity instead of just its arbitrary storage order.
+    unsure = []
+    for tube_id, tube in df_output.groupby('rlnHelicalTubeID'):
+        if tube_id not in directions or len(tube) < 2:
+            print(f"  ⚠ Tube {tube_id}: no picks within {neighbor_radius:.0f} Å of the line; "
+                  "its direction is left as it was")
+            continue
+        sign, share = directions[tube_id]
+        axes = sign * _line_tangents(tube[COORD_COLUMNS].to_numpy(dtype=float))
+        before = _tilt_psi_to_unit_vector(
+            tube['rlnAngleTilt'].to_numpy(), tube['rlnAnglePsi'].to_numpy())
+        if np.sum(before * axes) < 0 and (tube['rlnAngleRot'] != 0).any():
+            df_output.loc[tube.index, 'rlnAngleRot'] = 0.0
+            print(f"  ⚠ Tube {tube_id}: turned around, so its rlnAngleRot is reset to 0")
+        tilt, psi = _unit_vector_to_tilt_psi(axes)
+        df_output.loc[tube.index, ['rlnAngleTilt', 'rlnAnglePsi']] = np.column_stack([tilt, psi])
+        print(f"  Tube {tube_id}: {share:.0%} of picks agree on direction")
+        if share < 0.6:
+            unsure.append(str(tube_id))
+
+    if unsure:
+        print(f"  ⚠ Picks disagree on the direction of tube(s) {', '.join(unsure)}, "
+              "please check them")
+    return df_output
+
+
+def assign_twist_angles(df: pd.DataFrame, twist_angle: float) -> pd.DataFrame:
+    """
+    Add a fixed increment per particle along each tube to rlnAngleRot.
+
+    Rot is the roll around the particle's own axis, so this models the real twist of
+    the protofilaments. Tilt and Psi say where the tube points and are not changed.
+
+    Rot grows in the direction the particles point (their Tilt/Psi), never simply in
+    row order. This gives all tubes the same handedness. It also stays right if a
+    tube's direction turns out to be wrong, because a helix keeps its handedness when
+    it is viewed from the other end.
+
+    Particles are ordered along the tube's principal axis. Particle i gets
+    i * twist_angle on top of its current Rot (0 if there is none).
     """
     if 'rlnHelicalTubeID' not in df.columns:
         raise ValueError("rlnHelicalTubeID column required for twist assignment")
@@ -380,37 +406,28 @@ def assign_twist_angles(
         df_out['rlnAngleRot'] = 0.0
     # A STAR file with Rot = 0 everywhere is read as integers, which can't hold the ramp
     df_out['rlnAngleRot'] = df_out['rlnAngleRot'].astype(float)
+    has_direction = all(c in df_out.columns for c in ('rlnAngleTilt', 'rlnAnglePsi'))
 
     print(f"\n{'='*60}")
     print("TWIST ANGLE ASSIGNMENT")
     print(f"{'='*60}")
     print(f"  Twist angle per particle: {twist_angle}°")
 
-    tube_ids = df_out['rlnHelicalTubeID'].unique()
-    for tube_id in tube_ids:
-        mask = df_out['rlnHelicalTubeID'] == tube_id
-        group = df_out[mask]
-        coords = group[COORD_COLUMNS].to_numpy(dtype=float)
-
-        if len(coords) > 1:
-            centered = coords - coords.mean(axis=0)
-            _, _, Vt = np.linalg.svd(centered, full_matrices=False)
-            projections = centered @ Vt[0]
-            # Anchor the arbitrary SVD sign to the tube's own existing row
-            # order, so ramp direction doesn't flip randomly between tubes.
-            if projections[-1] < projections[0]:
-                projections = -projections
-            order = np.argsort(projections)
-        else:
-            order = np.array([0])
-
-        flip = polarity_flips.get(tube_id, 1) if polarity_flips else 1
-        indices = group.index[order]
-        increment = np.arange(len(indices)) * twist_angle * flip
+    tubes = df_out.groupby('rlnHelicalTubeID')
+    for _, tube in tubes:
+        if len(tube) < 2:
+            continue
+        coords = tube[COORD_COLUMNS].to_numpy(dtype=float)
+        _, _, vt = np.linalg.svd(coords - coords.mean(axis=0), full_matrices=False)
+        forward = coords[-1] - coords[0]
+        if has_direction:
+            forward = _tilt_psi_to_unit_vector(
+                tube['rlnAngleTilt'].to_numpy(dtype=float),
+                tube['rlnAnglePsi'].to_numpy(dtype=float)).mean(axis=0)
+        along = vt[0] if vt[0] @ forward >= 0 else -vt[0]
+        indices = tube.index[np.argsort(coords @ along)]
         df_out.loc[indices, 'rlnAngleRot'] = normalize_angle(
-            df_out.loc[indices, 'rlnAngleRot'].to_numpy(dtype=float) + increment
-        )
+            df_out.loc[indices, 'rlnAngleRot'].to_numpy() + np.arange(len(indices)) * twist_angle)
 
-    print(f"  ✓ Assigned twist angles to {len(tube_ids)} tubes, "
-          f"{len(df_out)} particles total")
+    print(f"  ✓ Assigned twist angles to {tubes.ngroups} tubes, {len(df_out)} particles total")
     return df_out

@@ -18,7 +18,6 @@ import sys
 import os
 import argparse
 import pandas as pd
-from typing import Dict
 
 # Add parent directory to path to import utils modules
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -218,14 +217,11 @@ def add_twist_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--twist_angle', type=float, default=0.0,
                        help='Angular increment in degrees per particle along each tube (default: 0.0)')
     parser.add_argument('--template', type=str, default=None,
-                       help='Original raw (pre-Fit) picks, used only to determine each tube\'s '
-                            'real polarity so the twist increment is applied with consistent '
-                            'handedness across tubes. Optional -- if omitted, twist falls back to '
-                            'row order only, which is self-consistent per tube but not guaranteed '
-                            'consistent between tubes.')
+                       help='Original picks (before Fit). They decide which way each tube points, '
+                            'for Psi, Tilt and the twist. Without them the tubes keep their '
+                            'current direction, which is arbitrary after Fit or Connect.')
     parser.add_argument('--neighbor_rad', type=float, default=100,
-                       help='Search radius in Angstroms for matching template particles when '
-                            'determining polarity (default: 100)')
+                       help='How far from a tube its picks can be, in Angstroms (default: 100)')
 
 
 def add_join_arguments(parser: argparse.ArgumentParser) -> None:
@@ -627,20 +623,17 @@ def cmd_predict(args: argparse.Namespace) -> None:
         print_error(f"{e}")
         sys.exit(1)
         
-def find_polarity(df_tubes: pd.DataFrame, df_template: pd.DataFrame,
-                  args: argparse.Namespace) -> Dict[int, int]:
-    """+1 / -1 per tube: whether the original picks say it points along or against row order."""
-    from utils.predict import match_picks_to_tubes, tube_directions
-    directions = tube_directions(
-        match_picks_to_tubes(df_tubes, df_template, args.angpix, args.neighbor_rad))
-    n_flipped = sum(1 for sign, _ in directions.values() if sign == -1)
-    print(f"[INFO] Determined polarity for {len(directions)} tube(s), "
-          f"{n_flipped} flipped relative to row order.")
-    unsure = [str(tube_id) for tube_id, (_, share) in directions.items() if share < 0.6]
-    if unsure:
-        print_warning(f"The picks disagree on the direction of tube(s) {', '.join(unsure)}; "
-                      "please check them.")
-    return {tube_id: sign for tube_id, (sign, _) in directions.items()}
+def run_twist(df_input: pd.DataFrame, args: argparse.Namespace) -> pd.DataFrame:
+    """Point the tubes as the original picks (args.template) say, then add the twist."""
+    from utils.predict import assign_twist_angles, orient_tubes
+    if args.template:
+        print_info(f"Original picks: {args.template}")
+        df_input = orient_tubes(
+            df_input, read_star(args.template), args.angpix, args.neighbor_rad)
+    else:
+        print_warning("No original picks given (--template): the tubes keep their current "
+                      "direction, which after Fit or Connect is arbitrary.")
+    return assign_twist_angles(df_input, args.twist_angle)
 
 
 def cmd_twist(args: argparse.Namespace) -> None:
@@ -648,29 +641,7 @@ def cmd_twist(args: argparse.Namespace) -> None:
     output_file = args.output or f"{os.path.splitext(args.input)[0]}_twisted.star"
     try:
         df_input = read_star(args.input)
-        from utils.predict import assign_twist_angles
-
-        polarity_flips = None
-        template_path = getattr(args, 'template', None)
-        if not template_path:
-            print_warning(
-                "No --template given for polarity correction; applying twist using row "
-                "order only (self-consistent per tube, but not guaranteed consistent "
-                "in real-world handedness between different tubes)."
-            )
-        elif not os.path.exists(template_path):
-            print_warning(f"Template file not found: {template_path}; "
-                          f"applying twist using row order only.")
-        else:
-            print(f"[INFO] Loading polarity reference template from: {template_path}")
-            try:
-                df_template = read_star(template_path)
-                polarity_flips = find_polarity(df_input, df_template, args)
-            except Exception as e:
-                print_warning(f"Could not determine polarity from template ({e}); "
-                              f"applying twist using row order only.")
-
-        df_twisted = assign_twist_angles(df_input, args.twist_angle, polarity_flips=polarity_flips)
+        df_twisted = run_twist(df_input, args)
         save_output_or_exit(df_twisted, output_file)
     except Exception as e:
         print_error(f"{e}")
@@ -803,10 +774,9 @@ def cmd_pipeline_mt(args: argparse.Namespace) -> None:
     Unlike cmd_pipeline (which ends in Predict, for cilia), this ends in Twist:
     Predict's per-particle angles are not reliable for MT's near-rotationally-
     symmetric geometry, so Rot is never kept from a real predict step. Instead,
-    the original raw picks (this pipeline's own input) are used internally,
-    once, purely to determine each tube's real polarity -- never saved as a
-    separate output -- and Twist applies its ramp on top of Connect's clean
-    geometric angles with that polarity already accounted for.
+    the original raw picks (this pipeline's own input) only decide which way
+    each tube points. Tilt and Psi follow the line in that direction, and Twist
+    adds its Rot ramp along it.
     """
     output_file = args.output or f"{os.path.splitext(args.input)[0]}_processed.star"
 
@@ -828,23 +798,8 @@ def cmd_pipeline_mt(args: argparse.Namespace) -> None:
         df_cleaned = run_cleaning(df_fitted, args, step_num=2)
         df_connected = run_connection(df_cleaned, args, step_num=3)
 
-        print_step_header(4, "TWIST (POLARITY-AWARE)")
-        from utils.predict import assign_twist_angles
-
-        polarity_flips = None
-        template_path = getattr(args, 'template', None)
-        if template_path and os.path.exists(template_path):
-            try:
-                df_template = read_star(template_path)
-                polarity_flips = find_polarity(df_connected, df_template, args)
-            except Exception as e:
-                print_warning(f"Could not determine polarity from template ({e}); "
-                              f"applying twist using row order only.")
-        else:
-            print_warning("No raw picks available for polarity correction; "
-                          "applying twist using row order only.")
-
-        df_final = assign_twist_angles(df_connected, args.twist_angle, polarity_flips=polarity_flips)
+        print_step_header(4, "TWIST")
+        df_final = run_twist(df_connected, args)
 
         if not df_final.empty:
             write_star(df_final, output_file, overwrite=True)

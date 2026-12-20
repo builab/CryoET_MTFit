@@ -70,7 +70,7 @@ def mtfit(session,
     """Run the full MT fitting pipeline, or just a single step of it, on a particle list model.
 
     template is the particle list with the original picks. Step 'predict' needs it, and
-    'twist' uses it, if given, for the polarity of each tube. The full pipeline starts
+    'twist' uses it, if given, for the direction of each tube. The full pipeline starts
     from the original picks, so it uses its own input.
     """
 

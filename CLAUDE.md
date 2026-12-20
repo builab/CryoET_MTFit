@@ -62,9 +62,12 @@ How a file actually transforms as it moves through the pipeline:
    for a near-rotationally-symmetric microtubule (see "Angle conventions").
 6. **Twist** (MT only): adds a synthetic per-particle `rlnAngleRot` ramp on
    top of whatever's already there, modeling the real biological twist
-   between protofilament dimers — optionally polarity-corrected via a
-   disposable internal Predict pass (never saved, used only to decide the
-   ramp's sign per tube).
+   between protofilament dimers. The original picks vote on each tube's
+   direction, which sets Tilt/Psi, and the ramp follows that direction, so all
+   tubes twist with the same handedness. The direction is a prediction: with a
+   13-PF template it is expected to be right for 13-PF microtubules but can be
+   wrong for 14-PF ones, even when the picks agree. That is a separate, open
+   problem.
 
 The GUI's Manual Tube Join and the `join` CLI subcommand operate directly on
 this same model: merging two `rlnHelicalTubeID` groups and re-running Fit's
