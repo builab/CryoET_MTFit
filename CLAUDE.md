@@ -12,7 +12,8 @@ refining microtubule/cilia particle picks in cryo-ET tomograms. Core pipeline:
 - Fit: initial curve fitting and clustering into tubes (assigns `rlnHelicalTubeID`)
 - Clean: removes overlapping/duplicate tube fragments
 - Connect: joins broken tube segments via trajectory extrapolation
-- Predict: assigns angles via template matching — the right choice for **cilia**
+- Predict: Tilt/Psi from the fitted line, direction and Rot from the original
+  picks — the right choice for **cilia**
 - Twist: assigns a synthetic per-particle Rot ramp — the right choice for **MT**
   (microtubules are near-rotationally-symmetric, so Predict's per-particle Rot
   is unreliable for them; see "Angle conventions" below)
@@ -51,9 +52,12 @@ How a file actually transforms as it moves through the pipeline:
    pairwise, deletes the shorter one where they overlap).
 4. **Connect**: merges genuinely broken segments of the same tube, re-running
    Fit's own resample on just the merged tube.
-5. **Predict**: maps real orientation from the raw picks (used as their own
-   "template") onto the fitted/connected tube via nearest-neighbor averaging.
-   For cilia, this is the final, trusted angle assignment. For MT, only the
+5. **Predict**: takes each angle from the source that knows it best. Tilt/Psi
+   come from the line through the tube's particles. The raw picks (the
+   "template") vote on which way that line points, as single picks are often
+   reversed, and give Rot, which is fitted smoothly along the tube. Rot drifts
+   by 10-40° along a cilium, so outliers are judged against that trend, never
+   against the tube's average. For cilia, this is the final, trusted angle assignment. For MT, only the
    *polarity* signal from this step is trusted — Rot itself is not reliable
    for a near-rotationally-symmetric microtubule (see "Angle conventions").
 6. **Twist** (MT only): adds a synthetic per-particle `rlnAngleRot` ramp on
