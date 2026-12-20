@@ -18,6 +18,7 @@ import sys
 import os
 import argparse
 import pandas as pd
+from typing import Dict
 
 # Add parent directory to path to import utils modules
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -25,7 +26,7 @@ sys.path.insert(0, PROJECT_ROOT)
 
 from utils.fit import fit_curves
 from utils.connect import connect_tubes
-from utils.predict import predict_angles
+from utils.predict import predict_angles, DEFAULT_LCC_KEEP_PERCENT, DEFAULT_ROT_WINDOW
 from utils.sort import group_and_sort
 
 from utils.clean import (
@@ -41,7 +42,6 @@ from utils.io import read_star, write_star, renumber_tubes, validate_dataframe, 
 # CONSTANTS
 # =============================================================================
 
-DEFAULT_LCC_KEEP_PERCENTAGE = 70.0  # Percentage of top LCC particles to keep
 
 # =============================================================================
 # UTILITY FUNCTIONS
@@ -199,15 +199,18 @@ def add_predict_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--neighbor_rad', type=float, default=100,
                        help='Radius for finding neighbor particles in Angstroms (default: 100)')
     parser.add_argument('--max_delta_deg', type=float, default=20,
-                       help='Max angle deviation within same tube in degrees (default: 20)')
-    parser.add_argument('--lcc_keep_percentage', type=float, default=DEFAULT_LCC_KEEP_PERCENTAGE,
-                       help=f'Percentage of LCC particles to keep (default: {DEFAULT_LCC_KEEP_PERCENTAGE})')
+                       help="Ignore picks whose Rot is further than this from the tube's trend, "
+                            'in degrees (default: 20)')
+    parser.add_argument('--lcc_keep_percentage', type=float, default=DEFAULT_LCC_KEEP_PERCENT,
+                       help='Percentage of picks to use in each tube, best rlnLCCmax first '
+                            f'(default: {DEFAULT_LCC_KEEP_PERCENT:.0f})')
     parser.add_argument('--direction', type=int, choices=[0, 1], default=0,
                             help='0: Keep as is, 1: Flip Psi direction')
-    parser.add_argument('--rot_smooth_factor', type=float, default=0.0,
-                       help='Blend weight (0-1) for local Rot angle smoothing; 0 disables it (default: 0.0)')
-    parser.add_argument('--rot_smooth_window', type=int, default=5,
-                       help='Number of neighboring particles to average over for Rot smoothing (default: 5)')
+    parser.add_argument('--rot_smooth_window', type=int, default=DEFAULT_ROT_WINDOW,
+                       help='Width of the window for fitting Rot along the tube, in particles '
+                            f'(default: {DEFAULT_ROT_WINDOW})')
+    # No longer used: Rot is always fitted smoothly. Accepted so that old scripts still run.
+    parser.add_argument('--rot_smooth_factor', type=float, default=None, help=argparse.SUPPRESS)
           
                        
 def add_twist_arguments(parser: argparse.ArgumentParser) -> None:
@@ -482,17 +485,15 @@ def run_prediction(df_input: pd.DataFrame, df_template: pd.DataFrame,
         angpix=args.angpix,
         neighbor_radius=args.neighbor_rad,
         lcc_keep_percent=args.lcc_keep_percentage,
-        snap_max_delta=args.max_delta_deg,
-        snap_min_points=5,
+        max_delta=args.max_delta_deg,
         direction=args.direction,
-        rot_smooth_factor=args.rot_smooth_factor,
         rot_smooth_window=args.rot_smooth_window)
     
     print_summary("Prediction Results", [
-        f"Particles with predicted angles: {len(df_all[0])}"
+        f"Particles with predicted angles: {len(df_all)}"
     ])
     
-    return df_all[0]
+    return df_all
 
 def run_sort(df_input: pd.DataFrame, args: argparse.Namespace) -> pd.DataFrame:
     """
@@ -626,13 +627,28 @@ def cmd_predict(args: argparse.Namespace) -> None:
         print_error(f"{e}")
         sys.exit(1)
         
+def find_polarity(df_tubes: pd.DataFrame, df_template: pd.DataFrame,
+                  args: argparse.Namespace) -> Dict[int, int]:
+    """+1 / -1 per tube: whether the original picks say it points along or against row order."""
+    from utils.predict import match_picks_to_tubes, tube_directions
+    directions = tube_directions(
+        match_picks_to_tubes(df_tubes, df_template, args.angpix, args.neighbor_rad))
+    n_flipped = sum(1 for sign, _ in directions.values() if sign == -1)
+    print(f"[INFO] Determined polarity for {len(directions)} tube(s), "
+          f"{n_flipped} flipped relative to row order.")
+    unsure = [str(tube_id) for tube_id, (_, share) in directions.items() if share < 0.6]
+    if unsure:
+        print_warning(f"The picks disagree on the direction of tube(s) {', '.join(unsure)}; "
+                      "please check them.")
+    return {tube_id: sign for tube_id, (sign, _) in directions.items()}
+
+
 def cmd_twist(args: argparse.Namespace) -> None:
     """Execute twist subcommand — assign rlnAngleRot via fixed angular increment per particle."""
     output_file = args.output or f"{os.path.splitext(args.input)[0]}_twisted.star"
     try:
         df_input = read_star(args.input)
-        from utils.predict import assign_twist_angles, filter_by_lcc, map_angles_from_template, \
-            compute_polarity_flips
+        from utils.predict import assign_twist_angles
 
         polarity_flips = None
         template_path = getattr(args, 'template', None)
@@ -649,13 +665,7 @@ def cmd_twist(args: argparse.Namespace) -> None:
             print(f"[INFO] Loading polarity reference template from: {template_path}")
             try:
                 df_template = read_star(template_path)
-                df_filtered = filter_by_lcc(df_input, df_template, args.angpix, args.neighbor_rad)
-                df_temp_predicted = map_angles_from_template(
-                    df_input, df_filtered, args.angpix, args.neighbor_rad)
-                polarity_flips = compute_polarity_flips(df_input, df_temp_predicted)
-                n_flipped = sum(1 for v in polarity_flips.values() if v == -1)
-                print(f"[INFO] Determined polarity for {len(polarity_flips)} tube(s), "
-                      f"{n_flipped} flipped relative to row order.")
+                polarity_flips = find_polarity(df_input, df_template, args)
             except Exception as e:
                 print_warning(f"Could not determine polarity from template ({e}); "
                               f"applying twist using row order only.")
@@ -819,22 +829,14 @@ def cmd_pipeline_mt(args: argparse.Namespace) -> None:
         df_connected = run_connection(df_cleaned, args, step_num=3)
 
         print_step_header(4, "TWIST (POLARITY-AWARE)")
-        from utils.predict import (
-            assign_twist_angles, filter_by_lcc, map_angles_from_template, compute_polarity_flips
-        )
+        from utils.predict import assign_twist_angles
 
         polarity_flips = None
         template_path = getattr(args, 'template', None)
         if template_path and os.path.exists(template_path):
             try:
                 df_template = read_star(template_path)
-                df_filtered = filter_by_lcc(df_connected, df_template, args.angpix, args.neighbor_rad)
-                df_temp_predicted = map_angles_from_template(
-                    df_connected, df_filtered, args.angpix, args.neighbor_rad)
-                polarity_flips = compute_polarity_flips(df_connected, df_temp_predicted)
-                n_flipped = sum(1 for v in polarity_flips.values() if v == -1)
-                print(f"[INFO] Determined polarity for {len(polarity_flips)} tube(s), "
-                      f"{n_flipped} flipped relative to row order.")
+                polarity_flips = find_polarity(df_connected, df_template, args)
             except Exception as e:
                 print_warning(f"Could not determine polarity from template ({e}); "
                               f"applying twist using row order only.")

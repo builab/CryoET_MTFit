@@ -97,8 +97,7 @@ def _run_one(filepath, params, output_path):
         # The pipeline's input is the original picks; a lone Predict gets them separately
         cmd += ["--template",     filepath if step == "pipeline" else params["template"],
                 "--neighbor_rad", str(params["neighbor_rad"]),
-                "--rot_smooth_factor", str(params["rot_smooth_factor"]),
-                "--rot_smooth_window", str(params["rot_smooth_window"])]
+                "--rot_smooth_window", str(params["rot_window"])]
     if step == "twist":
         cmd += ["--twist_angle", str(params["twist_angle"])]
         if params.get("template"):
@@ -366,19 +365,17 @@ class MTFitTool(ToolInstance):
         pred_form.setContentsMargins(8, 8, 8, 8)
         self._neighbor_rad  = self._float_spin(1.0,  1000.0, 100.0, 1)
         self._twist_angle   = self._float_spin(-180.0, 180.0,  0.0, 0.1)
-        self._rot_smooth_factor = self._float_spin(0.0, 1.0, 0.0, 0.1, "")
-        self._rot_smooth_factor.setToolTip(
-            "Blend weight for local Rot angle smoothing (0 = off, 1 = fully\n"
-            "replaced by the local average). Reduces small residual wobble,\n"
-            "e.g. right at a Connect join, without needing an outlier to trigger."
-        )
-        self._rot_smooth_window = self._int_spin(1, 51, 5)
-        self._rot_smooth_window.setToolTip("Number of neighboring particles to average over for Rot smoothing.")
+        self._rot_window = self._int_spin(5, 201, 31)
+        self._rot_window.setToolTip(
+            "Rot is fitted smoothly along each tube, from the original picks. This is the\n"
+            "number of neighboring particles that each fit covers: larger is smoother.\n"
+            "Keep it above the length of the steps caused by the template-matching\n"
+            "angle grid, usually 10-20 particles.\n"
+            "Tilt and Psi come from the line itself and need no smoothing.")
         pred_form.addRow("Neighbor radius (Å):", self._neighbor_rad)
         pred_form.addRow("Twist angle/particle (°):", self._twist_angle)
 
-        pred_form.addRow("Rot smoothing factor (0-1):", self._rot_smooth_factor)
-        pred_form.addRow("Rot smoothing window:", self._rot_smooth_window)
+        pred_form.addRow("Rot smoothing window (particles):", self._rot_window)
         tabs.addTab(pred_tab, "Predict / Twist")
 
         # ---- Batch folders and parameters file: a tab, to keep the panel short ----
@@ -1167,8 +1164,7 @@ class MTFitTool(ToolInstance):
             min_part_per_tube= self._min_part_per_tube.value(),
             neighbor_rad     = self._neighbor_rad.value(),
             twist_angle      = self._twist_angle.value(),
-            rot_smooth_factor= self._rot_smooth_factor.value(),
-            rot_smooth_window= self._rot_smooth_window.value(),
+            rot_window       = self._rot_window.value(),
         )
 
     def _apply_params(self, p):
@@ -1187,8 +1183,8 @@ class MTFitTool(ToolInstance):
         self._min_part_per_tube.setValue(p.get("min_part_per_tube", 5))
         self._neighbor_rad.setValue(p.get("neighbor_rad", 100.0))
         self._twist_angle.setValue(p.get("twist_angle", 0.0))
-        self._rot_smooth_factor.setValue(p.get("rot_smooth_factor", 0.0))
-        self._rot_smooth_window.setValue(p.get("rot_smooth_window", 5))
+        # Not read from the old "rot_smooth_window", whose default of 5 is too small
+        self._rot_window.setValue(p.get("rot_window", 31))
 
     def _auto_save_json(self):
         """Save params to the path in the JSON field, or default path if empty."""
