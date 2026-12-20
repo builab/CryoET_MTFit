@@ -26,7 +26,7 @@ sys.path.insert(0, PROJECT_ROOT)
 from utils.fit import fit_curves
 from utils.connect import connect_tubes
 from utils.predict import predict_angles, DEFAULT_LCC_KEEP_PERCENT, DEFAULT_ROT_WINDOW
-from utils.sort import group_and_sort
+from utils.sort import automatic_grouping_path, group_and_sort, manual_group_and_sort
 
 from utils.clean import (
     clean_tubes,
@@ -81,7 +81,7 @@ def print_error(message: str) -> None:
     print(f"[ERROR] {message}", file=sys.stderr)        
         
 def save_output_or_exit(df: pd.DataFrame, output_file: str, success_msg: str = None,
-                        sort_by_length: bool = True) -> None:
+                        renumber: bool = True) -> None:
     """
     Save dataframe to STAR file or exit if empty.
     
@@ -90,15 +90,15 @@ def save_output_or_exit(df: pd.DataFrame, output_file: str, success_msg: str = N
     df : DataFrame to save
     output_file : path to output file
     success_msg : optional custom success message (default: "Output saved to: {output_file}")
-    sort_by_length : number tubes 1..N from most to fewest particles (default).
-        False keeps the given tube order and only closes gaps, for callers whose
-        tube order is itself meaningful (doublet order from 'sort').
+    renumber : number tubes 1..N from most to fewest particles (default).
+        False keeps the tube IDs, for 'sort', where they are doublet numbers.
 
     Numbering is applied here rather than between pipeline steps because Connect's
     result depends on the order tubes are passed to it.
     """
     if not df.empty:
-        df = sort_tubes_by_length(df) if sort_by_length else renumber_tubes(df)
+        if renumber:
+            df = sort_tubes_by_length(df)
         write_star(df, output_file, overwrite=True)
         msg = success_msg if success_msg else f"Output saved to: {output_file}"
         print_success(msg)
@@ -240,24 +240,28 @@ def add_join_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def add_sort_arguments(parser: argparse.ArgumentParser) -> None:
-    """Add predict-specific arguments."""
+    """Add sort-specific arguments."""
     parser.add_argument('--n_cilia', type=int, default=None,
-                       help='Number of cilia in the tomogram')
+                       help='Number of cilia in the tomogram (default: detect)')
     parser.add_argument('--tilt_psi_threshold', type=float, default=10,
                        help='Tilt/Psi threshold for cilia group (default: 10)')
-    parser.add_argument('--rot_threshold', type=float, default=8,
-                       help='Max rot angle deviation within same tube for doublet group (default: 8)')
-    parser.add_argument('--coord_threshold', type=float, default=900,
-                       help='Max spacial distance threshold for cilia classification (default: 900)')
-    parser.add_argument('--fit_method', default="ellipse", choices=["ellipse","simple"], help="Ordering method")
-    parser.add_argument('--enforce_9_doublets', action='store_true', help="Force exactly 9 doublets per cilium")
+    parser.add_argument('--coord_threshold', type=float, default=900, help=argparse.SUPPRESS)
+    parser.add_argument('--remove_stray', action='store_true',
+                       help='Leave out tubes that belong to no cilium. By default they are kept, '
+                            'with rlnCiliaGroup 0 and tube IDs from 101')
+    parser.add_argument('--plot', type=str, metavar='PNG',
+                       help='Where to save the picture of the cross-sections '
+                            '(default: next to the output)')
     parser.add_argument('--export-json', type=str, metavar='FILE',
-                       help='Export automatic grouping to JSON file for record keeping')
-    
-    # Manual grouping options (mutually exclusive)
-    manual_group = parser.add_mutually_exclusive_group()
-    manual_group.add_argument('--manual', type=str, metavar='FILE',
-                       help='Manual grouping file (JSON format)')
+                       help='Where to save the grouping (default: <input>_grouping.json)')
+    parser.add_argument('--manual', type=str, metavar='FILE',
+                       help='Group and number the tubes as in this grouping file (JSON)')
+
+    # Accepted so that old scripts keep working; numbering now follows from tube positions
+    parser.add_argument('--rot_threshold', type=float, default=8, help=argparse.SUPPRESS)
+    parser.add_argument('--fit_method', default="ellipse", choices=["ellipse", "simple"],
+                       help=argparse.SUPPRESS)
+    parser.add_argument('--enforce_9_doublets', action='store_true', help=argparse.SUPPRESS)
 
 # =============================================================================
 # PIPELINE STEPS
@@ -514,55 +518,22 @@ def save_angle_plot(df_predicted: pd.DataFrame, df_template: pd.DataFrame,
 
 
 def run_sort(df_input: pd.DataFrame, args: argparse.Namespace) -> pd.DataFrame:
-    """
-    Predict angles based on template matching.
-    
-    Parameters
-    ----------
-    df_input : pd.DataFrame
-        Input DataFrame with particles (fitted tubes)
-    args : argparse.Namespace
-        Command line arguments
-        
-    Returns
-    -------
-    pd.DataFrame
-        DataFrame with sorted doublet
-    """
-    
+    """Group tubes into cilia and number the doublets clockwise around each one."""
     print("="*80)
     print("GROUP CILIA AND SORT DOUBLET NUMBER")
     print("="*80)
-    
-    print("This step is optional and be useful for Chlamydomonas.")
-    print("This step is NOT Tested yet for parallel cilia.")
-        
-    print_info(f"Sorting method: {args.fit_method}")
+    common = dict(out_png=args.plot, export_json=args.export_json,
+                  keep_strays=not args.remove_stray,
+                  title=os.path.splitext(os.path.basename(args.input))[0])
+    if args.manual:
+        print_info(f"Grouping file: {args.manual}")
+        return manual_group_and_sort(df_input, args.manual, args.angpix, **common)
     print_info(f"Tilt/Psi threshold: {args.tilt_psi_threshold}")
-    print_info(f"Distance Threshold: {args.coord_threshold} Å")
-    print_info(f"Rot threshold: {args.rot_threshold}")
-    if args.enforce_9_doublets:
-        print_info(f"Enforce 9 doublets: True")
-    
-    # ADD: Check if export_json is requested
-    export_json = getattr(args, 'export_json', None)
-    if export_json:
-        print_info(f"Will export grouping to: {export_json}")
+    return group_and_sort(df_input, args.angpix, n_cilia=args.n_cilia,
+                          tilt_psi_threshold=args.tilt_psi_threshold,
+                          coord_threshold=args.coord_threshold, **common)
 
-    df_sorted = group_and_sort(
-        df=df_input,
-        angpix=args.angpix,
-        n_cilia=args.n_cilia,
-        tilt_psi_threshold=args.tilt_psi_threshold,
-        rot_threshold=args.rot_threshold,
-        enforce_9_doublets=args.enforce_9_doublets,
-        fit_method=args.fit_method,
-        out_png=args.out_png,
-        export_json=export_json  # ADD THIS
-    )
-    
-    return df_sorted
-    
+
 # =============================================================================
 # COMMAND HANDLERS
 # =============================================================================
@@ -690,37 +661,16 @@ def cmd_join(args: argparse.Namespace) -> None:
 def cmd_sort(args: argparse.Namespace) -> None:
     """Execute sort subcommand."""
     output_file = args.output or f"{os.path.splitext(args.input)[0]}_sorted.star"
-    
+    if not args.plot:
+        args.plot = f"{os.path.splitext(output_file)[0]}_cross_section.png"
+
     try:
         df_input = read_star(args.input)
-        tomo = df_input['rlnTomoName'].iloc[0]
-        
-        # Generate JSON filename if export requested but no name given
-        if hasattr(args, 'export_json') and args.export_json:
-            json_file = args.export_json
-        else:
-            # Auto-generate JSON filename based on input
-            json_file = f"{os.path.splitext(args.input)[0]}_grouping.json"
-            args.export_json = json_file if not hasattr(args, 'manual') or not args.manual else None
-        
-        # Check for manual grouping
-        if hasattr(args, 'manual') and args.manual:
-            print("Using manual grouping from JSON file...")
-            from utils.sort import manual_group_and_sort
-            df_sorted = manual_group_and_sort(
-                df=df_input,
-                manual_json=args.manual,
-                angpix=args.angpix,
-                fit_method=args.fit_method,
-                out_png=f"{tomo}.png"
-            )
-        else:
-            # Automatic grouping
-            args.out_png = f"{tomo}.png"
-            df_sorted = run_sort(df_input, args)
-        
-        save_output_or_exit(df_sorted, output_file, sort_by_length=False)
-            
+        if not args.export_json and not args.manual:
+            args.export_json = automatic_grouping_path(f"{os.path.splitext(args.input)[0]}_grouping.json")
+        df_sorted = run_sort(df_input, args)
+        # The tube IDs say which cilium and doublet a tube is, so they are not renumbered
+        save_output_or_exit(df_sorted, output_file, renumber=False)
     except Exception as e:
         print_error(f"{e}")
         sys.exit(1)
@@ -867,7 +817,7 @@ Examples:
   %(prog)s clean fitted.star --dist_thres 100
   %(prog)s connect cleaned.star --dist_extrapolate 1500 --overlap_thres 80 --min_part_per_tube 5
   %(prog)s predict connected.star --template input.star --neighbor_rad 100 --max_delta_deg 20
-  %(prog)s sort processed.star --n_cilia 2 --tilt_psi_threshold 10 --rot_threshold 8
+  %(prog)s sort processed.star --n_cilia 2 --tilt_psi_threshold 10
 
   
   # Run full pipeline (no sort)

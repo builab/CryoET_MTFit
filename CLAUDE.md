@@ -70,6 +70,16 @@ How a file actually transforms as it moves through the pipeline:
    wrong for 14-PF ones, even when the picks agree. That is a separate, open
    problem.
 
+7. **Sort** (cilia, optional, run on its own after Predict): groups tubes into cilia and
+   numbers the doublets clockwise around each, looking along the direction the particles
+   point. Tube IDs then *mean* something: 1-9 is cilium 1, 11-19 is cilium 2, and 101
+   onwards are stray tubes. `rlnCiliaGroup` holds the cilium, 0 for strays. So Sort
+   comes last: every other step renumbers tubes from most to fewest particles.
+   Numbering comes from the tubes' positions, not from Rot. The picture
+   (`*_cross_section.png`) is a true view; don't mirror it, or the numbers stop being
+   clockwise. Each sort writes `*_grouping.json`, and Batch reuses one whose `method`
+   is `manual`, finding the tubes by position because IDs change once sorted.
+
 The GUI's Manual Tube Join and the `join` CLI subcommand operate directly on
 this same model: merging two `rlnHelicalTubeID` groups and re-running Fit's
 resample on just the merged tube, leaving every other tube's rows untouched.
