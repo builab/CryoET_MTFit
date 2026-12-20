@@ -27,9 +27,11 @@ _OUTPUT_SUFFIX = {
     "pipeline":    "_processed",
     "pipeline_mt": "_processed",
     "twist":       "_twisted",
+    "sort":        "_sorted",
 }
 
 _JOINED_SUFFIX = "_joined"
+_GROUPING, _CROSS_SECTION = "_grouping.json", "_cross_section.png"  # files made by Sort
 _PLOTTED_STEPS = ("predict", "pipeline")  # batch steps that get a plot of the angles
 _NUMBER_FIELD_WIDTH = 110  # pixels; fits "10000.00"
 
@@ -45,6 +47,37 @@ def _original_stem(name):
         if suffix is None:
             return stem
         stem = stem[:-len(suffix)]
+
+
+def _sort_file(star_path, kind, folder=None):
+    """Path of a file that goes with a sorted list: 'x_sorted.star' -> 'x_grouping.json'."""
+    stem = os.path.splitext(os.path.basename(star_path))[0]
+    suffix = _OUTPUT_SUFFIX["sort"]
+    if stem.endswith(suffix) and stem != suffix:
+        stem = stem[:-len(suffix)]
+    return os.path.join(folder or os.path.dirname(star_path), stem + kind)
+
+
+def _read_json(path):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _is_manual_grouping(path):
+    """True if a grouping file was made with Manual Sort."""
+    return _read_json(path).get("_metadata", {}).get("method") == "manual"
+
+
+def _sort_result(grouping_path):
+    """Status fields for the results table, from the grouping file that Sort wrote."""
+    info = _read_json(grouping_path).get("_metadata", {})
+    if info.get("status") == "needs_manual":
+        return dict(status="problematic", label="⚠ Needs manual sort", note=info.get("note", ""))
+    return dict(status="good", note=info.get("note", ""))
 
 
 def _find_picks_file(result_path, folder):
@@ -69,6 +102,18 @@ def _chimerax_python():
     if os.path.exists(plain):
         return plain
     return sys.executable
+
+
+def _sort_options(params):
+    """Command line options of 'sort'."""
+    options = ["--export-json", params["grouping"], "--plot", params["cross_section"]]
+    if params.get("manual"):
+        options += ["--manual", params["manual"]]
+    elif params["n_cilia"]:
+        options += ["--n_cilia", str(params["n_cilia"])]
+    if not params["keep_stray"]:
+        options.append("--remove_stray")
+    return options
 
 
 def _run_one(filepath, params, output_path, plot_path=None):
@@ -110,6 +155,8 @@ def _run_one(filepath, params, output_path, plot_path=None):
         if params.get("template"):
             cmd += ["--template", params["template"],
                     "--neighbor_rad", str(params["neighbor_rad"])]
+    if step == "sort":
+        cmd += _sort_options(params)
     if step == "pipeline_mt":
         # Starts from the raw picks, so the input file itself says which way
         # the tubes point -- no separate template field needed here.
@@ -201,9 +248,18 @@ def _set_tomo_name(star_path, tomo_name):
     starfile.write(blocks, star_path, overwrite=True)
 
 
+def _tube_id(model, pid):
+    """Tube ID of a particle, or 0 if the list has none."""
+    try:
+        return float(model.get_particle(pid)["rlnHelicalTubeID"])
+    except Exception:
+        return 0.0
+
+
 def _placements(model):
-    """Position and orientation of every particle of a list, to tell whether it was edited."""
-    return np.array([p.full_transform().matrix for _id, p in model.data], dtype=float)
+    """Position, orientation and tube of every particle, to tell whether a list was edited."""
+    return np.array([[*np.ravel(p.full_transform().matrix), _tube_id(model, pid)]
+                     for pid, p in model.data], dtype=float)
 
 
 def _same_placements(a, b):
@@ -327,6 +383,7 @@ class MTFitTool(ToolInstance):
         self._step_combo.addItem("3. Connect only",            userData="connect")
         self._step_combo.addItem("4. Predict only (cilia)",    userData="predict")
         self._step_combo.addItem("5. Twist only (MT)",         userData="twist")
+        self._step_combo.addItem("6. Sort only (cilia)",       userData="sort")
         self._step_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._step_combo.currentIndexChanged.connect(self._on_step_changed)
         step_row.addWidget(self._step_combo)
@@ -384,6 +441,29 @@ class MTFitTool(ToolInstance):
 
         pred_form.addRow("Rot smoothing window (particles):", self._rot_window)
         tabs.addTab(pred_tab, "Predict / Twist")
+
+        sort_tab = QWidget()
+        sort_form = QFormLayout(sort_tab)
+        sort_form.setContentsMargins(8, 8, 8, 8)
+        self._n_cilia = QComboBox()
+        self._n_cilia.addItem("Auto", userData=0)
+        for n in range(1, 5):
+            self._n_cilia.addItem(str(n), userData=n)
+        self._n_cilia.setFixedWidth(_NUMBER_FIELD_WIDTH)
+        self._n_cilia.setToolTip(
+            "How many cilia the tomogram has. Not used by Manual Sort.")
+        self._keep_stray = QCheckBox("Keep stray tubes")
+        self._keep_stray.setChecked(True)
+        self._keep_stray.setToolTip(
+            "Stray tubes belong to no cilium: groups of fewer than 5 tubes, or tubes you leave\n"
+            "out in Manual Sort.\n"
+            "On: they stay in the result, marked with rlnCiliaGroup 0 and tube IDs from 101.\n"
+            "Use this to judge how intact the cilia are.\n"
+            "Off: they are removed. Use this for doublet-specific averaging.")
+        sort_form.addRow("Number of cilia:", self._n_cilia)
+        sort_form.addRow(self._keep_stray)
+        self._sort_tab = sort_tab
+        tabs.addTab(sort_tab, "Sort")
 
         # ---- Batch folders and parameters file: a tab, to keep the panel short ----
         batch_tab = QWidget()
@@ -511,12 +591,87 @@ class MTFitTool(ToolInstance):
             "Join the two tubes in this particle list. Nothing is written to your file until you Save.")
         self._join_btn.clicked.connect(self._join_selected_tubes)
         join_btn_row.addWidget(self._join_btn, 1)
-        self._undo_btn = QPushButton("Undo Join")
-        self._undo_btn.setToolTip("Bring the particle list back to how it was before the last join")
+        self._undo_btn = QPushButton("Undo")
+        self._undo_btn.setToolTip("Bring the particle list back to how it was before the last change")
         self._undo_btn.clicked.connect(self._undo_join)
         join_btn_row.addWidget(self._undo_btn)
         join_layout.addLayout(join_btn_row)
         main_layout.addWidget(self._join_content)
+
+        # ---- Manual Sort ----
+        self._sort_check = QCheckBox("Manual Sort (tick to select whole tubes)")
+        self._sort_check.setToolTip(
+            "Group tubes into cilia by hand and choose tube 1 of each.\n"
+            "On: selecting one particle selects its whole tube.\n"
+            "Off: particles are selected one by one as usual.")
+        self._sort_check.toggled.connect(self._on_sort_mode_toggled)
+        main_layout.addWidget(self._sort_check)
+
+        self._sort_content = QWidget()
+        self._sort_content.setVisible(False)
+        sort_layout = QVBoxLayout(self._sort_content)
+        sort_layout.setContentsMargins(20, 0, 0, 0)
+
+        picked_row = QHBoxLayout()
+        self._sort_hint = QLabel("")
+        self._sort_hint.setWordWrap(True)
+        self._sort_hint.setMinimumHeight(2 * self._sort_hint.fontMetrics().lineSpacing())
+        picked_row.addWidget(self._sort_hint, 1)
+        self._sort_clear_btn = QPushButton("Clear")
+        self._sort_clear_btn.setToolTip("Deselect all tubes")
+        self._sort_clear_btn.clicked.connect(lambda: self._pick_sort_tubes(()))
+        picked_row.addWidget(self._sort_clear_btn)
+        sort_layout.addLayout(picked_row)
+
+        group_row = QHBoxLayout()
+        self._group_btn = QPushButton("Group as New Cilium")
+        self._group_btn.setToolTip("Put the selected tubes in a cilium of their own")
+        self._group_btn.clicked.connect(self._group_picked)
+        self._tube_1_btn = QPushButton("Set as Tube 1")
+        self._tube_1_btn.setToolTip("Start the numbering of its cilium at the selected tube")
+        self._tube_1_btn.clicked.connect(self._set_picked_first)
+        self._leave_out_btn = QPushButton("Leave Out")
+        self._leave_out_btn.setToolTip(
+            "Mark the selected tubes as stray. 'Keep stray tubes' in the Sort tab decides\n"
+            "whether they stay in the list.")
+        self._leave_out_btn.clicked.connect(self._leave_out_picked)
+        for button in (self._group_btn, self._tube_1_btn, self._leave_out_btn):
+            group_row.addWidget(button)
+        sort_layout.addLayout(group_row)
+
+        self._sort_table = QTableWidget(0, 4)
+        self._sort_table.setHorizontalHeaderLabels(["Group", "Tubes", "Tube 1", ""])
+        self._sort_table.setToolTip("Click a row to select its tubes in the 3D view")
+        sort_header = self._sort_table.horizontalHeader()
+        for col in (0, 2, 3):
+            sort_header.setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        sort_header.setSectionResizeMode(1, QHeaderView.Stretch)
+        self._sort_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self._sort_table.setSelectionMode(QAbstractItemView.NoSelection)
+        self._sort_table.verticalHeader().setVisible(False)
+        self._sort_table.cellClicked.connect(self._on_sort_row_clicked)
+        sort_layout.addWidget(self._sort_table)
+
+        sort_btn_row = QHBoxLayout()
+        self._sort_btn = QPushButton("Sort")
+        self._sort_btn.setToolTip(
+            "Number the doublets clockwise around each cilium, looking along the direction the\n"
+            "particles point. Nothing is written to your file until you Save.")
+        self._sort_btn.clicked.connect(self._sort_manually)
+        sort_btn_row.addWidget(self._sort_btn, 1)
+        self._sort_undo_btn = QPushButton("Undo")
+        self._sort_undo_btn.setToolTip("Bring the particle list back to how it was before the last change")
+        self._sort_undo_btn.clicked.connect(self._undo_join)
+        sort_btn_row.addWidget(self._sort_undo_btn)
+        sort_layout.addLayout(sort_btn_row)
+        main_layout.addWidget(self._sort_content)
+
+        self._sort_model = None    # list that the groups below are for
+        self._sort_tubes = set()   # its tubes
+        self._sort_groups = []     # cilia made by the user: dicts of tubes, first, reverse
+        self._sort_rest = dict(first=None, reverse=False)  # the cilium of all remaining tubes
+        self._sort_stray = set()
+        self._sort_picked = set()
 
         self._join_model = None
         self._join_pid_to_tube = {}
@@ -656,6 +811,8 @@ class MTFitTool(ToolInstance):
         self._twist_angle.setEnabled(uses_twist)
 
         self._refresh_picks()
+        if step == "sort":
+            self._tabs.setCurrentWidget(self._sort_tab)
 
         if uses_twist:
             self._twist_angle.setToolTip(
@@ -849,13 +1006,13 @@ class MTFitTool(ToolInstance):
         self._join_tube_to_pids = {}
         self._join_particle_count = len(getattr(model, 'particle_ids', ()))
 
-        if not self._join_check.isChecked():
+        if not (self._join_check.isChecked() or self._sort_check.isChecked()):
             pass  # nothing to list until the user turns tube picking on
         elif model is None:
-            self.session.logger.info("MTFit: Manual Join — no particle list selected.")
+            self.session.logger.info("MTFit: tube picking — no particle list selected.")
         elif not (hasattr(model, 'get_particle') and hasattr(model, 'particle_ids')):
             self.session.logger.warning(
-                f"MTFit: Manual Join — selected model ({type(model).__name__}) "
+                f"MTFit: tube picking — selected model ({type(model).__name__}) "
                 "isn't an ArtiaX particle list.")
         else:
             tube_to_pids = {}
@@ -877,12 +1034,12 @@ class MTFitTool(ToolInstance):
 
             if n_errors and not tube_to_pids:
                 self.session.logger.warning(
-                    f"MTFit: Manual Join — could not read rlnHelicalTubeID for any of "
+                    f"MTFit: tube picking — could not read rlnHelicalTubeID for any of "
                     f"{n_errors} particles ({last_error!r}). Available attributes: "
                     f"{model.get_particle(model.particle_ids[0]).attributes() if model.size else 'n/a'}")
             elif n_errors:
                 self.session.logger.info(
-                    f"MTFit: Manual Join — {n_errors} particle(s) missing rlnHelicalTubeID, skipped.")
+                    f"MTFit: tube picking — {n_errors} particle(s) missing rlnHelicalTubeID, skipped.")
 
             for tube_id in sorted(tube_to_pids.keys()):
                 label = f"Tube {tube_id} ({len(tube_to_pids[tube_id])} pts)"
@@ -892,11 +1049,13 @@ class MTFitTool(ToolInstance):
         self._join_tube_a.blockSignals(False)
         self._join_tube_b.blockSignals(False)
         self._update_join_state()
+        self._refresh_sort_groups()
 
     def _on_join_mode_toggled(self, on):
         """Turn tube picking on or off with the Manual Tube Join checkbox."""
         self._join_content.setVisible(on)
         if on:
+            self._sort_check.setChecked(False)  # both use the selection in the 3D view
             self._refresh_join_tubes()
             # Use particles that are already selected as the first pick
             self._on_chimerax_selection_changed(None, None)
@@ -954,12 +1113,17 @@ class MTFitTool(ToolInstance):
 
     def _highlight_join_selection(self):
         """Select both chosen tubes' particles in the 3D view."""
+        self._highlight_tubes(
+            combo.currentData() for combo in (self._join_tube_a, self._join_tube_b))
+
+    def _highlight_tubes(self, tubes):
+        """Select exactly these tubes' particles in the 3D view."""
         model = self._join_model
         if model is None or not self._join_tube_to_pids:
             return
         wanted_pids = set()
-        for combo in (self._join_tube_a, self._join_tube_b):
-            wanted_pids.update(self._join_tube_to_pids.get(combo.currentData(), []))
+        for tube_id in tubes:
+            wanted_pids.update(self._join_tube_to_pids.get(tube_id, []))
         try:
             mask = np.array([pid in wanted_pids for pid in model.particle_ids], dtype=bool)
             # Only write real changes: each write makes ChimeraX report a new selection
@@ -980,6 +1144,9 @@ class MTFitTool(ToolInstance):
         after our own highlighting. It must therefore change nothing when the
         selection already matches Tube A/B.
         """
+        if self._sort_check.isChecked():
+            self._on_sort_selection_changed()
+            return
         model = self._join_model
         if not self._join_check.isChecked() or model is None or not self._join_tube_to_pids:
             return
@@ -1054,33 +1221,51 @@ class MTFitTool(ToolInstance):
             self._update_join_state("The particle list has changed. Select the two tubes again.")
             return
 
+        self._edit_in_place(
+            model, "join",
+            ["--tube_a", str(int(tube_a)), "--tube_b", str(int(tube_b)),
+             "--poly_order", str(self._poly.value()),
+             "--sample_step", str(self._sample_step.value())],
+            f"joined tubes {int(tube_a)} and {int(tube_b)}")
+
+    def _edit_in_place(self, model, command, options, done, files=None):
+        """
+        Run an mt_fit.py subcommand on an open list and show the result in its place.
+
+        The change can be undone, and reaches the user's file only when they save it.
+
+        Args:
+            done: What was done, for the messages.
+            files: Files that the command writes and that are saved along with the list,
+                as {name ending: path}.
+
+        Returns:
+            The new particle list, or None if it failed.
+        """
         # The result keeps the list's name, so input and output need their own folders
         name = os.path.basename(model.name)
         if not name.lower().endswith('.star'):
             name += '.star'
-        join_dir = tempfile.mkdtemp(dir=self._work_dir)
-        before_star = os.path.join(join_dir, "before", name)
-        joined_star = os.path.join(join_dir, "joined", name)
+        work_dir = tempfile.mkdtemp(dir=self._work_dir)
+        before_star = os.path.join(work_dir, "before", name)
+        after_star = os.path.join(work_dir, "after", name)
         os.makedirs(os.path.dirname(before_star))
-        os.makedirs(os.path.dirname(joined_star))
+        os.makedirs(os.path.dirname(after_star))
 
         try:
             run(self.session, f'save "{before_star}" partlist {self._model_id_string(model)}')
 
-            cmd = [_chimerax_python(), os.path.join(_BUNDLE_DIR, "mt_fit.py"), "join", before_star,
-                   "--tube_a", str(int(tube_a)), "--tube_b", str(int(tube_b)),
-                   "--angpix", str(self._voxel_size.value()),
-                   "--poly_order", str(self._poly.value()),
-                   "--sample_step", str(self._sample_step.value()),
-                   "-o", joined_star]
+            cmd = [_chimerax_python(), os.path.join(_BUNDLE_DIR, "mt_fit.py"), command, before_star,
+                   "--angpix", str(self._voxel_size.value()), *options, "-o", after_star]
             env = os.environ.copy()
             env["PYTHONPATH"] = _BUNDLE_DIR + os.pathsep + env.get("PYTHONPATH", "")
             proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
             if proc.returncode != 0:
                 lines = [l for l in proc.stderr.strip().splitlines() if l.strip()]
-                self.session.logger.error(
-                    f"MTFit: join failed: {lines[-1] if lines else 'Unknown error'}")
-                return
+                reason = lines[-1] if lines else "Unknown error"
+                self._show_status(f"{command} failed — see Log")
+                self.session.logger.error(f"MTFit: {command} failed: {reason}")
+                return None
 
             row = self._row_of(model)
             if row is None:
@@ -1091,33 +1276,332 @@ class MTFitTool(ToolInstance):
                 self._track_model(row, model)
 
             undo = self._undo.get(model, [])
-            joined = self._replace_model(model, joined_star)
-            self._undo[joined] = undo + [dict(star=before_star, after=_placements(joined))]
+            result = self._results[row]
+            previous = {key: result.get(key) for key in ("status", "label", "note", "files")}
+            groups = self._sort_state()
+            new = self._replace_model(model, after_star)
+            self._undo[new] = undo + [dict(star=before_star, after=_placements(new),
+                                           result=previous, groups=groups)]
+            # Files of an earlier sort don't describe the list any more
+            result.update(files=files or {}, status="good", label=None, note="")
+            self._update_row(row)
             self._update_join_state(
-                f"Joined tubes {int(tube_a)} and {int(tube_b)}. Select two more tubes, "
+                f"{done[0].upper()}{done[1:]}. Select two more tubes, "
                 "or press Save in the results table.")
-            self.session.logger.info(
-                f"MTFit: joined tubes {int(tube_a)} and {int(tube_b)} in {name} (not saved yet)")
+            self.session.logger.info(f"MTFit: {done} in {name} (not saved yet)")
+            return new
         except Exception as e:
-            self.session.logger.error(f"MTFit: join failed: {e}")
+            self.session.logger.error(f"MTFit: {command} failed: {e}")
+            return None
 
     def _undo_join(self, *_):
-        """Bring the current particle list back to how it was before its last join."""
+        """Bring the current particle list back to how it was before its last join or sort."""
         model = self._join_model
         undo = self._undo.get(model) if model is not None else None
         if not undo:
             return
         last = undo[-1]
         if not _same_placements(_placements(model), last["after"]) and not self._confirm(
-                "You edited this particle list after the join. "
-                "Undoing the join also undoes those edits. Continue?"):
+                "You edited this particle list after the last join or sort. "
+                "Undoing that also undoes those edits. Continue?"):
             return
         try:
             restored = self._replace_model(model, last["star"])
             self._undo[restored] = undo[:-1]
-            self._update_join_state("The last join was undone.")
+            row = self._row_of(restored)
+            if row is not None:
+                self._results[row].update(last["result"])
+                self._update_row(row)
+            self._restore_sort_state(last["groups"])
+            self._update_join_state("The last change was undone.")
+            self._update_sort_state("The last change was undone.")
         except Exception as e:
-            self.session.logger.error(f"MTFit: could not undo the join: {e}")
+            self.session.logger.error(f"MTFit: could not undo: {e}")
+
+    # ------------------------------------------------------------------
+    # Manual Sort
+    # ------------------------------------------------------------------
+
+    def _on_sort_mode_toggled(self, on):
+        """Turn tube picking on or off with the Manual Sort checkbox."""
+        self._sort_content.setVisible(on)
+        if on:
+            self._join_check.setChecked(False)  # both use the selection in the 3D view
+            self._refresh_join_tubes()
+            # Use particles that are already selected as the first pick
+            self._on_sort_selection_changed()
+        else:
+            # Don't leave whole tubes selected, where a later delete would remove them
+            if self._sort_picked:
+                self._pick_sort_tubes(())
+            self._refresh_join_tubes()
+
+    def _refresh_sort_groups(self):
+        """Match the groups to the tubes of the current list, starting over for another list."""
+        if not self._sort_check.isChecked():
+            return
+        model, tubes = self._join_model, set(self._join_tube_to_pids)
+        if model is not self._sort_model:
+            self._sort_model = model
+            self._sort_tubes = tubes
+            self._sort_picked = set()
+            self._sort_groups, self._sort_stray = self._groups_of_sorted_list()
+            self._sort_rest = dict(first=None, reverse=False)
+            if self._sort_groups:
+                # Keep the last cilium as "the rest", as when grouping by hand
+                last = self._sort_groups.pop()
+                self._sort_rest = dict(first=last["first"], reverse=last["reverse"])
+        else:
+            self._sort_tubes = tubes
+            self._sort_picked &= tubes
+            self._sort_stray &= tubes
+            for group in self._sort_groups:
+                group["tubes"] &= tubes
+            self._tidy_sort_groups()
+        self._update_sort_state()
+
+    def _groups_of_sorted_list(self):
+        """The cilia and stray tubes of a list that Sort numbered, else none."""
+        cilia, stray = {}, set()
+        for tube_id, pids in self._join_tube_to_pids.items():
+            try:
+                number = int(round(float(self._join_model.get_particle(pids[0])["rlnCiliaGroup"])))
+            except Exception:
+                return [], set()
+            if number == 0:
+                stray.add(tube_id)
+            else:
+                cilia.setdefault(number, set()).add(tube_id)
+        # Another step may have renumbered the tubes since they were sorted
+        numbered = all((t - 1) // 10 + 1 == n for n, tubes in cilia.items() for t in tubes)
+        return [dict(tubes=tubes, first=min(tubes) if numbered else None, reverse=False)
+                for _number, tubes in sorted(cilia.items())], stray
+
+    def _rest_tubes(self):
+        """Tubes that are in no group and not left out: the last cilium."""
+        return self._sort_tubes - self._sort_stray - set().union(
+            *(g["tubes"] for g in self._sort_groups))
+
+    def _cilia(self):
+        """All cilia in order, the remaining tubes last. Changing a dict changes the group."""
+        rest = self._rest_tubes()
+        return self._sort_groups + ([self._sort_rest] if rest else [])
+
+    def _tubes_of(self, cilium):
+        return self._rest_tubes() if cilium is self._sort_rest else cilium["tubes"]
+
+    def _tidy_sort_groups(self):
+        """Drop empty groups, and tube 1 of a group that no longer has it."""
+        self._sort_groups = [g for g in self._sort_groups if g["tubes"]]
+        for cilium in (*self._sort_groups, self._sort_rest):
+            if cilium["first"] not in self._tubes_of(cilium):
+                cilium["first"] = None
+
+    def _sort_state(self):
+        return dict(groups=[dict(g, tubes=set(g["tubes"])) for g in self._sort_groups],
+                    rest=dict(self._sort_rest), stray=set(self._sort_stray))
+
+    def _restore_sort_state(self, state):
+        self._sort_groups = [dict(g, tubes=set(g["tubes"])) for g in state["groups"]]
+        self._sort_rest = dict(state["rest"])
+        self._sort_stray = set(state["stray"])
+        if self._sort_check.isChecked():
+            self._refresh_sort_groups()
+
+    def _pick_sort_tubes(self, tubes):
+        """Make these the selected tubes, in the panel and in the 3D view."""
+        self._sort_picked = set(tubes) & self._sort_tubes
+        self._highlight_tubes(self._sort_picked)
+        self._update_sort_state()
+
+    def _take_from_groups(self, tubes):
+        """Remove tubes from whatever group they are in. Returns a tube 1 among them, if any."""
+        first = next((c["first"] for c in self._cilia() if c["first"] in tubes), None)
+        for group in self._sort_groups:
+            group["tubes"] -= tubes
+        self._sort_stray -= tubes
+        return first
+
+    def _group_picked(self, *_):
+        picked = set(self._sort_picked)
+        if not picked:
+            self._update_sort_state("Select the tubes of the cilium first.")
+            return
+        first = self._take_from_groups(picked)
+        self._sort_groups.append(dict(tubes=picked, first=first, reverse=False))
+        self._tidy_sort_groups()
+        self._pick_sort_tubes(())
+
+    def _leave_out_picked(self, *_):
+        picked = set(self._sort_picked)
+        if not picked:
+            self._update_sort_state("Select the tubes to leave out first.")
+            return
+        self._take_from_groups(picked)
+        self._sort_stray |= picked
+        self._tidy_sort_groups()
+        self._pick_sort_tubes(())
+
+    def _set_picked_first(self, *_):
+        if len(self._sort_picked) != 1:
+            self._update_sort_state("Select exactly one tube to make it tube 1.")
+            return
+        tube_id = next(iter(self._sort_picked))
+        cilium = next((c for c in self._cilia() if tube_id in self._tubes_of(c)), None)
+        if cilium is None:
+            self._update_sort_state(f"Tube {tube_id} is left out. Group it into a cilium first.")
+            return
+        cilium["first"] = tube_id
+        self._pick_sort_tubes(())
+
+    def _on_sort_row_clicked(self, row, _col):
+        cilia = self._cilia()
+        self._pick_sort_tubes(self._tubes_of(cilia[row]) if row < len(cilia) else self._sort_stray)
+
+    def _on_sort_selection_changed(self):
+        """
+        Add the tube of a particle that the user selects to the selected tubes, or take it
+        away if it was selected already.
+
+        Like in Manual Tube Join, this also runs after our own highlighting, and must then
+        change nothing.
+        """
+        model = self._join_model
+        if model is None or not self._join_tube_to_pids:
+            return
+        try:
+            if model.deleted:
+                return
+            if self._join_particles_changed():
+                self._refresh_join_tubes()
+            mask = model.selected_particles
+            if mask is None:
+                return
+            counts = {}
+            for pid, selected in zip(model.particle_ids, mask):
+                if selected and pid in self._join_pid_to_tube:
+                    tube_id = self._join_pid_to_tube[pid]
+                    counts[tube_id] = counts.get(tube_id, 0) + 1
+        except Exception:
+            return
+
+        selected = set(counts)
+        partial = {t for t, n in counts.items() if n < len(self._join_tube_to_pids[t])}
+        picked = self._sort_picked
+        if selected - picked:
+            picked = picked | selected
+        elif selected == picked and not partial:
+            return  # our own highlighting
+        elif selected == picked or len(selected) == 1:
+            picked = picked - partial  # clicked a selected tube again
+        elif not selected:
+            other = self._other_selected_particle_list()
+            if other is not None:
+                self._update_sort_state(
+                    f"The selected particles are in {other.name}. "
+                    "Choose that particle list at the top to sort its tubes.")
+                return
+        # A click that missed all tubes ends up here too: the tubes picked so far stay
+        self._pick_sort_tubes(picked)
+
+    def _update_sort_state(self, message=None):
+        """Show the groups and what can be done with the selected tubes."""
+        from Qt.QtWidgets import QTableWidgetItem, QToolButton
+        listed = lambda tubes: ", ".join(str(t) for t in sorted(tubes))
+        picked = self._sort_picked
+        undo = self._undo.get(self._join_model) if self._join_model is not None else None
+        self._sort_undo_btn.setEnabled(bool(undo))
+        self._sort_btn.setEnabled(bool(self._sort_tubes))
+        if message is None:
+            if not self._sort_tubes:
+                message = ("The particle list chosen at the top has no tubes. "
+                           "Choose a processed one.")
+            elif not picked:
+                message = "Select a particle on each tube of a cilium in the 3D view."
+            else:
+                message = (f"Selected: tube{'s' if len(picked) > 1 else ''} {listed(picked)} "
+                           f"({len(picked)}). Click a selected tube again to remove it.")
+        self._sort_hint.setText(message)
+
+        cilia = self._cilia()
+        rows = []
+        for number, cilium in enumerate(cilia, 1):
+            rest = " (the rest)" if cilium is self._sort_rest and self._sort_groups else ""
+            rows.append((f"Cilium {number}{rest}", listed(self._tubes_of(cilium)),
+                         str(cilium["first"]) if cilium["first"] is not None else "Auto"))
+        if self._sort_stray:
+            rows.append(("Left out", listed(self._sort_stray), ""))
+        for row in range(self._sort_table.rowCount()):
+            old = self._sort_table.cellWidget(row, 3)
+            if old is not None:
+                old.hide()  # Qt deletes it only later, and would show it in a corner until then
+                self._sort_table.removeCellWidget(row, 3)
+        self._sort_table.setRowCount(len(rows))
+        for row, values in enumerate(rows):
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setToolTip(value)
+                self._sort_table.setItem(row, col, item)
+            if row < len(cilia):
+                button = QToolButton()
+                button.setText("Reverse")
+                button.setCheckable(True)
+                button.setChecked(cilia[row]["reverse"])
+                button.setToolTip("Number this cilium counterclockwise instead of clockwise")
+                button.toggled.connect(lambda on, c=cilia[row]: c.update(reverse=on))
+                self._sort_table.setCellWidget(row, 3, button)
+        # Only as high as its rows, up to four
+        height = self._sort_table.horizontalHeader().sizeHint().height() + 4 + sum(
+            self._sort_table.rowHeight(row) for row in range(min(len(rows), 4)))
+        self._sort_table.setFixedHeight(height)
+
+    def _sort_manually(self, *_):
+        """Sort the current list by the groups in the table."""
+        model = self._join_model
+        if model is None:
+            self.session.logger.error("MTFit: no particle list selected.")
+            return
+        if self._join_particles_changed():
+            self._refresh_join_tubes()
+            self._update_sort_state("The particle list has changed. Check the groups and sort again.")
+            return
+        cilia = self._cilia()
+        if not cilia:
+            self._update_sort_state("All tubes are left out. Group at least one cilium.")
+            return
+        for number, cilium in enumerate(cilia, 1):
+            n = len(self._tubes_of(cilium))
+            if n < 3:
+                self._update_sort_state(
+                    f"Cilium {number} has only {n} tube{'s' if n > 1 else ''}. A cilium needs "
+                    "at least 3: leave out the tubes that belong to none.")
+                return
+
+        grouping = {f"cilium_{i}": dict(tubes=sorted(self._tubes_of(c)), tube_1=c["first"],
+                                        reversed=c["reverse"]) for i, c in enumerate(cilia, 1)}
+        grouping["stray"] = sorted(self._sort_stray)
+        folder = tempfile.mkdtemp(dir=self._work_dir)
+        request = os.path.join(folder, "request.json")
+        with open(request, "w") as f:
+            json.dump(grouping, f)
+        files = {_GROUPING: os.path.join(folder, "grouping.json"),
+                 _CROSS_SECTION: os.path.join(folder, "cross_section.png")}
+        options = _sort_options(dict(
+            grouping=files[_GROUPING], cross_section=files[_CROSS_SECTION], manual=request,
+            keep_stray=self._keep_stray.isChecked()))
+        reverse = [c["reverse"] for c in cilia]
+        new = self._edit_in_place(model, "sort", options, "sorted the tubes", files)
+        if new is None:
+            self._update_sort_state("Could not sort. The reason is in ChimeraX's Log.")
+            return
+        # Keep the directions chosen, so that sorting again changes nothing else
+        for cilium, reversed_ in zip(self._cilia(), reverse):
+            cilium["reverse"] = reversed_
+        row = self._row_of(new)
+        self._results[row].update(_sort_result(files[_GROUPING]))
+        self._update_row(row)
+        self._update_sort_state(
+            f"Sorted: {self._results[row]['note']}. Press Save in the results table to keep it.")
 
     def _replace_model(self, model, star_path):
         """Open star_path in place of a particle list, keeping its look, row and original picks."""
@@ -1175,6 +1659,8 @@ class MTFitTool(ToolInstance):
             neighbor_rad     = self._neighbor_rad.value(),
             twist_angle      = self._twist_angle.value(),
             rot_window       = self._rot_window.value(),
+            n_cilia          = self._n_cilia.currentData(),
+            keep_stray       = self._keep_stray.isChecked(),
         )
 
     def _apply_params(self, p):
@@ -1195,6 +1681,8 @@ class MTFitTool(ToolInstance):
         self._twist_angle.setValue(p.get("twist_angle", 0.0))
         # Not read from the old "rot_smooth_window", whose default of 5 is too small
         self._rot_window.setValue(p.get("rot_window", 31))
+        self._n_cilia.setCurrentIndex(max(0, self._n_cilia.findData(p.get("n_cilia", 0))))
+        self._keep_stray.setChecked(bool(p.get("keep_stray", True)))
 
     def _auto_save_json(self):
         """Save params to the path in the JSON field, or default path if empty."""
@@ -1312,6 +1800,14 @@ class MTFitTool(ToolInstance):
             out_dir  = self._output_folder_edit.text().strip() or tmp_dir
             os.makedirs(out_dir, exist_ok=True)
             output_path = os.path.join(out_dir, f"{base}{suffix}.star")
+            files = {}
+            if step == "sort":
+                grouping = _sort_file(output_path, _GROUPING)
+                if _is_manual_grouping(grouping):  # never replace one made by hand
+                    grouping = _sort_file(output_path, "_grouping_auto.json")
+                files = {_GROUPING: grouping,
+                         _CROSS_SECTION: _sort_file(output_path, _CROSS_SECTION)}
+                params.update(grouping=files[_GROUPING], cross_section=files[_CROSS_SECTION])
 
             returncode, stderr = _run_one(tmp_star, params, output_path)
 
@@ -1345,7 +1841,10 @@ class MTFitTool(ToolInstance):
                 has_folder = bool(self._output_folder_edit.text().strip())
                 result = dict(status="good", path=tmp_star, output_path=output_path,
                               save_path=output_path if has_folder else None,
-                              in_particles=in_count, note="", **stats)
+                              in_particles=in_count, note="", files=files, **stats)
+                if step == "sort":
+                    result.update(_sort_result(files[_GROUPING]))
+                    self._show_status(result["note"])
         except Exception as e:
             self._show_status("error — see Log")
             self.session.logger.error(f"MTFit: unexpected error in '{step}': {e}")
@@ -1446,6 +1945,18 @@ class MTFitTool(ToolInstance):
             except Exception:
                 in_count = "?"
 
+            files = {}
+            if step == "sort":
+                # A sort done by hand is used again instead of sorting automatically
+                places = [_sort_file(filepath, _GROUPING), _sort_file(filepath, _GROUPING, out_dir)]
+                manual = next((p for p in places if _is_manual_grouping(p)), None)
+                files = {_GROUPING: _sort_file(output_path, _GROUPING),
+                         _CROSS_SECTION: _sort_file(output_path, _CROSS_SECTION)}
+                params = dict(params, manual=manual, grouping=files[_GROUPING],
+                              cross_section=files[_CROSS_SECTION])
+                if os.path.exists(files[_CROSS_SECTION]):
+                    os.remove(files[_CROSS_SECTION])  # never leave an old picture beside a new result
+
             picks = picks_files.get(filepath)
             if step == "predict" and picks is None:
                 returncode = 1
@@ -1457,6 +1968,8 @@ class MTFitTool(ToolInstance):
             if returncode != 0:
                 lines = [l for l in stderr.strip().splitlines() if l.strip()]
                 note  = lines[-1] if lines else "Unknown error"
+                if files and params["manual"]:
+                    note += f" (using {os.path.basename(params['manual'])})"
                 result = dict(index=i, status="failed", path=filepath, output_path=None,
                               in_particles=in_count, note=note,
                               particles=0, tubes=0, parts_per_tube="", mean_psi="", mean_tilt="")
@@ -1480,7 +1993,9 @@ class MTFitTool(ToolInstance):
                     note = ""
                 result = dict(index=i, status="problematic" if prob else "good",
                               path=filepath, output_path=output_path, save_path=output_path,
-                              in_particles=in_count, note=note, **stats)
+                              in_particles=in_count, note=note, files=files, **stats)
+                if step == "sort":
+                    result.update(_sort_result(files[_GROUPING]))
 
             self._result_queue.put(result)
 
@@ -1685,6 +2200,8 @@ class MTFitTool(ToolInstance):
             self._table.setCellWidget(i, 0, None)
             self._table.setItem(i, 0, QTableWidgetItem(""))
 
+        label = result.get("label") or label
+
         # cols 1-7: text data
         display_name = (os.path.basename(result["output_path"])
                         if result.get("output_path") else os.path.basename(result["path"]))
@@ -1702,12 +2219,15 @@ class MTFitTool(ToolInstance):
         ]
         for offset, val in enumerate(vals):
             col = offset + 1
-            item = self._table.item(i, col) or QTableWidgetItem()
+            item = self._table.item(i, col)
+            if item is None:
+                item = QTableWidgetItem()
+                self._table.setItem(i, col, item)
             item.setText(val)
-            self._table.setItem(i, col, item)
             if color:
                 item.setBackground(color)
         self._table.item(i, 1).setToolTip(display_name)  # the column can be narrow
+        self._table.item(i, 2).setToolTip(result.get("note") or "")
 
         # col 8: action buttons
         if has_list and self._table.cellWidget(i, 8) is None:
@@ -1798,6 +2318,10 @@ class MTFitTool(ToolInstance):
                 self.session.logger.error("MTFit: this list is closed and has no file to save.")
                 return False
             os.replace(part, path)
+            for kind, source in (result.get("files") or {}).items():
+                target = _sort_file(path, kind)
+                if os.path.exists(source) and os.path.abspath(source) != os.path.abspath(target):
+                    shutil.copyfile(source, target)
         except Exception as e:
             self.session.logger.error(f"MTFit: could not save {path}: {e}")
             return False
