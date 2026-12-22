@@ -31,7 +31,7 @@ _OUTPUT_SUFFIX = {
 }
 
 _JOINED_SUFFIX = "_joined"
-_ACTIONS_COL = 6  # results table: checkbox, File, Status, Particles, Tubes, Mean Psi, Actions
+_ACTIONS_COL = 6  # results table: checkbox, File, Status, Part, Tubes, Psi, Actions
 _GROUPING, _CROSS_SECTION = "_grouping.json", "_cross_section.png"  # files made by Sort
 _PLOTTED_STEPS = ("predict", "pipeline")  # batch steps that get a plot of the angles
 _NUMBER_FIELD_WIDTH = 110  # pixels; fits "10000.00"
@@ -728,7 +728,7 @@ class MTFitTool(ToolInstance):
         # col 0 = checkbox, 1 = File, 2 = Status, 3-5 = stats, 6 = actions
         self._table = QTableWidget(0, _ACTIONS_COL + 1)
         self._table.setHorizontalHeaderLabels(
-            ["", "File", "Status", "Particles", "Tubes", "Mean Psi°", "Actions"]
+            ["", "File", "Status", "Part", "Tubes", "Psi°", "Actions"]
         )
         hh = self._table.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.Fixed)
