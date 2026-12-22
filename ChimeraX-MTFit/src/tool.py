@@ -31,6 +31,7 @@ _OUTPUT_SUFFIX = {
 }
 
 _JOINED_SUFFIX = "_joined"
+_ACTIONS_COL = 6  # results table: checkbox, File, Status, Particles, Tubes, Mean Psi, Actions
 _GROUPING, _CROSS_SECTION = "_grouping.json", "_cross_section.png"  # files made by Sort
 _PLOTTED_STEPS = ("predict", "pipeline")  # batch steps that get a plot of the angles
 _NUMBER_FIELD_WIDTH = 110  # pixels; fits "10000.00"
@@ -724,16 +725,16 @@ class MTFitTool(ToolInstance):
         csv_row.addWidget(save_csv_btn)
         results_layout.addLayout(csv_row)
 
-        # col 0 = checkbox, 1 = File, 2 = Status, 3-9 = stats / action
-        self._table = QTableWidget(0, 9)
+        # col 0 = checkbox, 1 = File, 2 = Status, 3-5 = stats, 6 = actions
+        self._table = QTableWidget(0, _ACTIONS_COL + 1)
         self._table.setHorizontalHeaderLabels(
-            ["", "File", "Status", "In ✦", "Out ✦", "Tubes", "Pts/Tube", "Mean Psi°", "Actions"]
+            ["", "File", "Status", "Particles", "Tubes", "Mean Psi°", "Actions"]
         )
         hh = self._table.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.Fixed)
         hh.resizeSection(0, 28)
         hh.setSectionResizeMode(1, QHeaderView.Stretch)
-        for col in (2, 3, 4, 5, 6, 7, 8):
+        for col in range(2, _ACTIONS_COL + 1):
             hh.setSectionResizeMode(col, QHeaderView.ResizeToContents)
         self._table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -2239,7 +2240,7 @@ class MTFitTool(ToolInstance):
 
         label = result.get("label") or label
 
-        # cols 1-7: text data
+        # cols 1-5: text data
         display_name = (os.path.basename(result["output_path"])
                         if result.get("output_path") else os.path.basename(result["path"]))
         if result.get("unsaved"):
@@ -2248,10 +2249,8 @@ class MTFitTool(ToolInstance):
         vals = [
             display_name,
             label,
-            str(result.get("in_particles", "")),
             str(result.get("particles", "")),
             str(result.get("tubes", "")),
-            str(result.get("parts_per_tube", "")),
             str(result.get("mean_psi", "")),
         ]
         for offset, val in enumerate(vals):
@@ -2266,8 +2265,8 @@ class MTFitTool(ToolInstance):
         self._table.item(i, 1).setToolTip(display_name)  # the column can be narrow
         self._table.item(i, 2).setToolTip(result.get("note") or "")
 
-        # col 8: action buttons
-        if has_list and self._table.cellWidget(i, 8) is None:
+        # col 6: action buttons
+        if has_list and self._table.cellWidget(i, _ACTIONS_COL) is None:
             cell = QWidget()
             cell_layout = QHBoxLayout(cell)
             cell_layout.setContentsMargins(2, 2, 2, 2)
@@ -2292,7 +2291,7 @@ class MTFitTool(ToolInstance):
             menu.addAction("Close in ChimeraX (keeps the file)", lambda row=i: self._remove_row(row))
             more.setMenu(menu)
             cell_layout.addWidget(more)
-            self._table.setCellWidget(i, 8, cell)
+            self._table.setCellWidget(i, _ACTIONS_COL, cell)
             self._sync_header_checkbox()
 
     def _open_row(self, row):
