@@ -104,6 +104,20 @@ def _chimerax_python():
     return sys.executable
 
 
+def _ranges(tubes):
+    """Tube IDs as short ranges: 1-9, 11, 13-15."""
+    parts, tubes = [], sorted(tubes)
+    for i, tube in enumerate(tubes):
+        if i and tube == tubes[i - 1] + 1:
+            continue
+        end = tube
+        while end + 1 in tubes:
+            end += 1
+        parts.append(str(tube) if end == tube else f"{tube}–{end}" if end > tube + 1
+                     else f"{tube}, {end}")
+    return ", ".join(parts)
+
+
 def _sort_options(params):
     """Command line options of 'sort'."""
     options = ["--export-json", params["grouping"], "--plot", params["cross_section"]]
@@ -352,8 +366,10 @@ class MTFitTool(ToolInstance):
         model_row.addWidget(refresh_btn)
         main_layout.addLayout(model_row)
 
-        # ---- Original picks (template for Predict / Twist) ----
-        picks_row = QHBoxLayout()
+        # ---- Original picks (template for Predict / Twist), shown only when used ----
+        self._picks_row = QWidget()
+        picks_row = QHBoxLayout(self._picks_row)
+        picks_row.setContentsMargins(0, 0, 0, 0)
         self._picks_label = QLabel("Original picks:")
         self._picks_label.setToolTip(
             "The template-matching particle list that the tubes were fitted from.\n"
@@ -370,7 +386,7 @@ class MTFitTool(ToolInstance):
         self._picks_browse_btn.setFixedWidth(65)
         self._picks_browse_btn.clicked.connect(self._browse_picks)
         picks_row.addWidget(self._picks_browse_btn)
-        main_layout.addLayout(picks_row)
+        main_layout.addWidget(self._picks_row)
 
         # ---- Step selector ----
         step_row = QHBoxLayout()
@@ -460,8 +476,13 @@ class MTFitTool(ToolInstance):
             "On: they stay in the result, marked with rlnCiliaGroup 0 and tube IDs from 101.\n"
             "Use this to judge how intact the cilia are.\n"
             "Off: they are removed. Use this for doublet-specific averaging.")
-        sort_form.addRow("Number of cilia:", self._n_cilia)
-        sort_form.addRow(self._keep_stray)
+        settings_row = QHBoxLayout()
+        settings_row.addWidget(QLabel("Number of cilia:"))
+        settings_row.addWidget(self._n_cilia)
+        settings_row.addSpacing(16)
+        settings_row.addWidget(self._keep_stray)
+        settings_row.addStretch()
+        sort_form.addRow(settings_row)
         self._sort_tab = sort_tab
         tabs.addTab(sort_tab, "Sort")
 
@@ -525,7 +546,7 @@ class MTFitTool(ToolInstance):
 
         # Take only the height the fields need
         tabs.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
-        self._tabs, self._batch_tab = tabs, batch_tab
+        self._tabs, self._batch_tab, self._pred_tab = tabs, batch_tab, pred_tab
         main_layout.addWidget(tabs)
 
         # ---- Two run buttons ----
@@ -546,17 +567,17 @@ class MTFitTool(ToolInstance):
         # Off by default, because picking expands every selection to a whole tube,
         # which must not happen while the user is selecting single particles, e.g.
         # to delete them. The controls below only show while it is on.
-        self._join_check = QCheckBox("Manual Tube Join (tick to select whole tubes)")
+        self._join_check = QCheckBox("Manual Tube Join (pick tubes in 3D)")
         self._join_check.setToolTip(
             "On: selecting one particle selects its whole tube and fills Tube A/B.\n"
-            "Off: particles are selected one by one as usual.")
+            "Off: particles are selected one by one as usual. Leaving this tab turns it off.")
         self._join_check.toggled.connect(self._on_join_mode_toggled)
-        main_layout.addWidget(self._join_check)
+        pred_form.addRow(self._join_check)
 
         self._join_content = QWidget()
         self._join_content.setVisible(False)
         join_layout = QVBoxLayout(self._join_content)
-        join_layout.setContentsMargins(20, 0, 0, 0)
+        join_layout.setContentsMargins(0, 0, 0, 0)
 
         join_row = QHBoxLayout()
         join_row.addWidget(QLabel("Tube A:"))
@@ -582,7 +603,6 @@ class MTFitTool(ToolInstance):
 
         self._join_hint = QLabel("")
         self._join_hint.setWordWrap(True)
-        self._join_hint.setMinimumHeight(2 * self._join_hint.fontMetrics().lineSpacing())
         join_layout.addWidget(self._join_hint)
 
         join_btn_row = QHBoxLayout()
@@ -596,35 +616,28 @@ class MTFitTool(ToolInstance):
         self._undo_btn.clicked.connect(self._undo_join)
         join_btn_row.addWidget(self._undo_btn)
         join_layout.addLayout(join_btn_row)
-        main_layout.addWidget(self._join_content)
+        pred_form.addRow(self._join_content)
 
         # ---- Manual Sort ----
-        self._sort_check = QCheckBox("Manual Sort (tick to select whole tubes)")
+        self._sort_check = QCheckBox("Manual Sort (pick tubes in 3D)")
         self._sort_check.setToolTip(
             "Group tubes into cilia by hand and choose tube 1 of each.\n"
             "On: selecting one particle selects its whole tube.\n"
-            "Off: particles are selected one by one as usual.")
+            "Off: particles are selected one by one as usual. Leaving this tab turns it off.")
         self._sort_check.toggled.connect(self._on_sort_mode_toggled)
-        main_layout.addWidget(self._sort_check)
+        sort_form.addRow(self._sort_check)
 
         self._sort_content = QWidget()
         self._sort_content.setVisible(False)
         sort_layout = QVBoxLayout(self._sort_content)
-        sort_layout.setContentsMargins(20, 0, 0, 0)
+        sort_layout.setContentsMargins(0, 0, 0, 0)
 
-        picked_row = QHBoxLayout()
         self._sort_hint = QLabel("")
         self._sort_hint.setWordWrap(True)
-        self._sort_hint.setMinimumHeight(2 * self._sort_hint.fontMetrics().lineSpacing())
-        picked_row.addWidget(self._sort_hint, 1)
-        self._sort_clear_btn = QPushButton("Clear")
-        self._sort_clear_btn.setToolTip("Deselect all tubes")
-        self._sort_clear_btn.clicked.connect(lambda: self._pick_sort_tubes(()))
-        picked_row.addWidget(self._sort_clear_btn)
-        sort_layout.addLayout(picked_row)
+        sort_layout.addWidget(self._sort_hint)
 
         group_row = QHBoxLayout()
-        self._group_btn = QPushButton("Group as New Cilium")
+        self._group_btn = QPushButton("Group as Cilium")
         self._group_btn.setToolTip("Put the selected tubes in a cilium of their own")
         self._group_btn.clicked.connect(self._group_picked)
         self._tube_1_btn = QPushButton("Set as Tube 1")
@@ -635,12 +648,15 @@ class MTFitTool(ToolInstance):
             "Mark the selected tubes as stray. 'Keep stray tubes' in the Sort tab decides\n"
             "whether they stay in the list.")
         self._leave_out_btn.clicked.connect(self._leave_out_picked)
-        for button in (self._group_btn, self._tube_1_btn, self._leave_out_btn):
+        self._sort_clear_btn = QPushButton("Clear")
+        self._sort_clear_btn.setToolTip("Deselect all tubes")
+        self._sort_clear_btn.clicked.connect(lambda: self._pick_sort_tubes(()))
+        for button in (self._group_btn, self._tube_1_btn, self._leave_out_btn, self._sort_clear_btn):
             group_row.addWidget(button)
         sort_layout.addLayout(group_row)
 
         self._sort_table = QTableWidget(0, 4)
-        self._sort_table.setHorizontalHeaderLabels(["Group", "Tubes", "Tube 1", ""])
+        self._sort_table.setHorizontalHeaderLabels(["Cilium", "Tubes", "Tube 1", "Reverse"])
         self._sort_table.setToolTip("Click a row to select its tubes in the 3D view")
         sort_header = self._sort_table.horizontalHeader()
         for col in (0, 2, 3):
@@ -653,7 +669,7 @@ class MTFitTool(ToolInstance):
         sort_layout.addWidget(self._sort_table)
 
         sort_btn_row = QHBoxLayout()
-        self._sort_btn = QPushButton("Sort")
+        self._sort_btn = QPushButton("Sort Tubes")
         self._sort_btn.setToolTip(
             "Number the doublets clockwise around each cilium, looking along the direction the\n"
             "particles point. Nothing is written to your file until you Save.")
@@ -664,7 +680,11 @@ class MTFitTool(ToolInstance):
         self._sort_undo_btn.clicked.connect(self._undo_join)
         sort_btn_row.addWidget(self._sort_undo_btn)
         sort_layout.addLayout(sort_btn_row)
-        main_layout.addWidget(self._sort_content)
+        sort_form.addRow(self._sort_content)
+
+        # Each tab is only as tall as itself, not as the tallest one
+        tabs.currentChanged.connect(self._on_tab_changed)
+        self._on_tab_changed()
 
         self._sort_model = None    # list that the groups below are for
         self._sort_tubes = set()   # its tubes
@@ -681,9 +701,9 @@ class MTFitTool(ToolInstance):
             SELECTION_CHANGED, self._on_chimerax_selection_changed)
 
         # ---- Results table ----
-        self._results_group = QGroupBox(
-            "Results  (⚠ Problematic = 0 tubes found OR <30% particles retained)"
-        )
+        self._results_group = QGroupBox("Results")
+        self._results_group.setToolTip(
+            "⚠ Problematic: no tubes found, or fewer than 30% of the particles kept")
         results_layout = QVBoxLayout(self._results_group)
 
         csv_row = QHBoxLayout()
@@ -796,6 +816,20 @@ class MTFitTool(ToolInstance):
         folder = QFileDialog.getExistingDirectory(None, "Select folder with the original picks")
         if folder:
             self._picks_folder_edit.setText(folder)
+
+    def _on_tab_changed(self, *_):
+        """Size the tabs to the open one, and stop picking tubes in a tab that is closed."""
+        from Qt.QtWidgets import QSizePolicy
+        current = self._tabs.currentWidget()
+        for i in range(self._tabs.count()):
+            page = self._tabs.widget(i)
+            policy = QSizePolicy.Preferred if page is current else QSizePolicy.Ignored
+            page.setSizePolicy(policy, policy)
+        if current is not self._pred_tab:
+            self._join_check.setChecked(False)
+        if current is not self._sort_tab:
+            self._sort_check.setChecked(False)
+        self._tabs.updateGeometry()
 
     def _on_models_changed(self, trigger_name, changes):
         self._refresh_models()
@@ -969,8 +1003,7 @@ class MTFitTool(ToolInstance):
             if picks is not None:
                 self._picks_combo.setCurrentIndex(max(0, self._picks_combo.findData(picks)))
         self._picks_combo.blockSignals(False)
-        for w in (self._picks_label, self._picks_combo, self._picks_browse_btn):
-            w.setEnabled(used)
+        self._picks_row.setVisible(used)
 
     def _on_picks_chosen(self, *_):
         self._remember_picks(self._get_selected_model(), self._picks_combo.currentData())
@@ -1506,7 +1539,8 @@ class MTFitTool(ToolInstance):
 
     def _update_sort_state(self, message=None):
         """Show the groups and what can be done with the selected tubes."""
-        from Qt.QtWidgets import QTableWidgetItem, QToolButton
+        from Qt.QtWidgets import QTableWidgetItem, QCheckBox, QHBoxLayout, QWidget
+        from Qt.QtCore import Qt
         listed = lambda tubes: ", ".join(str(t) for t in sorted(tubes))
         picked = self._sort_picked
         undo = self._undo.get(self._join_model) if self._join_model is not None else None
@@ -1526,11 +1560,11 @@ class MTFitTool(ToolInstance):
         cilia = self._cilia()
         rows = []
         for number, cilium in enumerate(cilia, 1):
-            rest = " (the rest)" if cilium is self._sort_rest and self._sort_groups else ""
-            rows.append((f"Cilium {number}{rest}", listed(self._tubes_of(cilium)),
+            rest = " (rest)" if cilium is self._sort_rest and self._sort_groups else ""
+            rows.append((f"{number}{rest}", _ranges(self._tubes_of(cilium)),
                          str(cilium["first"]) if cilium["first"] is not None else "Auto"))
         if self._sort_stray:
-            rows.append(("Left out", listed(self._sort_stray), ""))
+            rows.append(("Left out", _ranges(self._sort_stray), ""))
         for row in range(self._sort_table.rowCount()):
             old = self._sort_table.cellWidget(row, 3)
             if old is not None:
@@ -1543,15 +1577,18 @@ class MTFitTool(ToolInstance):
                 item.setToolTip(value)
                 self._sort_table.setItem(row, col, item)
             if row < len(cilia):
-                button = QToolButton()
-                button.setText("Reverse")
-                button.setCheckable(True)
-                button.setChecked(cilia[row]["reverse"])
-                button.setToolTip("Number this cilium counterclockwise instead of clockwise")
-                button.toggled.connect(lambda on, c=cilia[row]: c.update(reverse=on))
-                self._sort_table.setCellWidget(row, 3, button)
+                cell = QWidget()
+                box = QCheckBox(cell)
+                box.setChecked(cilia[row]["reverse"])
+                box.setToolTip("Number this cilium counterclockwise instead of clockwise")
+                box.toggled.connect(lambda on, c=cilia[row]: c.update(reverse=on))
+                cell_layout = QHBoxLayout(cell)
+                cell_layout.setContentsMargins(0, 0, 0, 0)
+                cell_layout.addWidget(box, 0, Qt.AlignCenter)
+                self._sort_table.setCellWidget(row, 3, cell)
         # Only as high as its rows, up to four
-        height = self._sort_table.horizontalHeader().sizeHint().height() + 4 + sum(
+        height = (self._sort_table.horizontalHeader().sizeHint().height()
+                  + 2 * self._sort_table.frameWidth() + 2) + sum(
             self._sort_table.rowHeight(row) for row in range(min(len(rows), 4)))
         self._sort_table.setFixedHeight(height)
 
@@ -2163,7 +2200,7 @@ class MTFitTool(ToolInstance):
         self._header_cb.blockSignals(False)
 
     def _fill_row(self, i, result):
-        from Qt.QtWidgets import QTableWidgetItem, QPushButton, QCheckBox, QWidget, QHBoxLayout
+        from Qt.QtWidgets import QTableWidgetItem, QPushButton, QCheckBox, QWidget, QHBoxLayout, QToolButton, QMenu
         from Qt.QtGui import QColor
         from Qt.QtCore import Qt
 
@@ -2240,16 +2277,21 @@ class MTFitTool(ToolInstance):
                  self._open_row),
                 ("Save", 44, "Save your edits to this row's file, replacing it without asking.\n"
                              "Asks where to save only if there is no file yet.", self._save_row),
-                ("As…", 36, "Save As: save to another file, which this row then uses",
-                 self._save_row_as),
-                ("✕", 24, "Close this row's list in ChimeraX (does not delete the file)",
-                 self._remove_row),
             ):
                 button = QPushButton(text)
                 button.setFixedWidth(width)
                 button.setToolTip(tip)
                 button.clicked.connect(lambda _c, row=i, act=action: act(row))
                 cell_layout.addWidget(button)
+            more = QToolButton()
+            more.setText("⋯")
+            more.setToolTip("Save As, or close the list in ChimeraX")
+            more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+            menu = QMenu(more)
+            menu.addAction("Save As…", lambda row=i: self._save_row_as(row))
+            menu.addAction("Close in ChimeraX (keeps the file)", lambda row=i: self._remove_row(row))
+            more.setMenu(menu)
+            cell_layout.addWidget(more)
             self._table.setCellWidget(i, 8, cell)
             self._sync_header_checkbox()
 
