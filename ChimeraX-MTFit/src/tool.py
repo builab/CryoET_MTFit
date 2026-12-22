@@ -730,6 +730,9 @@ class MTFitTool(ToolInstance):
         self._table.setHorizontalHeaderLabels(
             ["", "File", "Status", "Part", "Tubes", "Psi°", "Actions"]
         )
+        for col, tip in ((3, "Number of particles in the result"),
+                         (5, "Mean Psi of the particles (degrees)")):
+            self._table.horizontalHeaderItem(col).setToolTip(tip)
         hh = self._table.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.Fixed)
         hh.resizeSection(0, 28)
