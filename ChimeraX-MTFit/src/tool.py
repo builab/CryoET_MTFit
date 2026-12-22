@@ -2204,7 +2204,7 @@ class MTFitTool(ToolInstance):
         self._header_cb.blockSignals(False)
 
     def _fill_row(self, i, result):
-        from Qt.QtWidgets import QTableWidgetItem, QPushButton, QCheckBox, QWidget, QHBoxLayout, QToolButton, QMenu
+        from Qt.QtWidgets import QTableWidgetItem, QPushButton, QCheckBox, QWidget, QHBoxLayout
         from Qt.QtGui import QColor
         from Qt.QtCore import Qt
 
@@ -2285,15 +2285,11 @@ class MTFitTool(ToolInstance):
                 button.setToolTip(tip)
                 button.clicked.connect(lambda _c, row=i, act=action: act(row))
                 cell_layout.addWidget(button)
-            more = QToolButton()
-            more.setText("⋯")
-            more.setToolTip("Save As, or close the list in ChimeraX")
-            more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-            menu = QMenu(more)
-            menu.addAction("Save As…", lambda row=i: self._save_row_as(row))
-            menu.addAction("Close in ChimeraX (keeps the file)", lambda row=i: self._remove_row(row))
-            more.setMenu(menu)
-            cell_layout.addWidget(more)
+            close = QPushButton("✕")
+            close.setFixedWidth(24)
+            close.setToolTip("Close this row's list in ChimeraX (does not delete the file)")
+            close.clicked.connect(lambda _c, row=i: self._remove_row(row))
+            cell_layout.addWidget(close)
             self._table.setCellWidget(i, _ACTIONS_COL, cell)
             self._sync_header_checkbox()
 
