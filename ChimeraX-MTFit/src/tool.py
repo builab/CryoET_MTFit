@@ -716,7 +716,9 @@ class MTFitTool(ToolInstance):
         clear_btn.clicked.connect(self._clear_results)
         csv_row.addWidget(clear_btn)
         combine_btn = QPushButton("Combine Selected…")
-        combine_btn.setToolTip("Combine the checked output files into one STAR file")
+        combine_btn.setToolTip("Combine the checked output files into one STAR file.\n"
+                               "With nothing checked, choose a folder: every STAR file in it written by\n"
+                               "MTFit is combined.")
         combine_btn.clicked.connect(self._combine_selected)
         csv_row.addWidget(combine_btn)
         save_csv_btn = QPushButton("Save CSV…")
@@ -2419,17 +2421,55 @@ class MTFitTool(ToolInstance):
 
         paths = [self._results[r].get("output_path") for r in checked_rows]
         checked_paths = [p for p in paths if p and os.path.exists(p)]
+        out_dir = self._output_folder_edit.text().strip() or os.path.expanduser("~")
 
-        if not checked_paths:
-            self.session.logger.warning("MTFit: no rows checked for combining.")
+        if not checked_rows:
+            # Files from several batches, gathered in one folder
+            folder = QFileDialog.getExistingDirectory(
+                None, "Combine every STAR file in this folder", out_dir)
+            if not folder:
+                return
+            checked_paths = sorted(
+                os.path.join(folder, name) for name in os.listdir(folder)
+                if name.lower().endswith(".star") and os.path.isfile(os.path.join(folder, name)))
+            # Only lists written by MTFit: they have tubes and the tomogram's name.
+            # This leaves out original picks kept in the same folder
+            from .utils.io import read_star
+            written, skipped = [], []
+            for path in checked_paths:
+                try:
+                    columns = read_star(path).columns
+                except Exception:
+                    columns = ()
+                if "rlnHelicalTubeID" in columns and "rlnTomoName" in columns:
+                    written.append(path)
+                else:
+                    skipped.append(os.path.basename(path))
+            if skipped:
+                self.session.logger.info(
+                    f"MTFit: left out {len(skipped)} file(s) not written by MTFit "
+                    f"(no tube IDs or tomogram name): {', '.join(skipped)}")
+            checked_paths = written
+            if not checked_paths:
+                self.session.logger.warning(f"MTFit: no STAR files written by MTFit in {folder}.")
+                return
+            out_dir = folder
+        elif not checked_paths:
+            self.session.logger.warning("MTFit: the checked rows have no output file to combine.")
             return
 
-        out_dir = self._output_folder_edit.text().strip() or os.path.expanduser("~")
         default = os.path.join(out_dir, "combined.star")
         out_path, _ = QFileDialog.getSaveFileName(
             None, "Save combined STAR file as", default, "STAR files (*.star)"
         )
         if not out_path:
+            return
+
+        # Never combine an earlier result into itself
+        checked_paths = [p for p in checked_paths
+                         if os.path.abspath(p) != os.path.abspath(out_path)]
+        if not checked_paths:
+            self.session.logger.warning("MTFit: nothing to combine besides the output file.")
             return
 
         try:
