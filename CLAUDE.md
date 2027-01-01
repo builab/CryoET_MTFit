@@ -22,7 +22,7 @@ Code layout:
 - `ChimeraX-MTFit/src/tool.py` — the GUI (ToolInstance, Qt panel)
 - `ChimeraX-MTFit/src/mt_fit.py` — CLI entry point, one subcommand per step
 - `ChimeraX-MTFit/src/utils/` — core logic (`fit.py`, `clean.py`, `connect.py`,
-  `predict.py`, `sort.py`, `setops.py` (Intersect), `io.py`, and `plot.py` for the `*_angles.png` diagnostic
+  `predict.py`, `sort.py`, `setops.py` (Compare), `io.py`, and `plot.py` for the `*_angles.png` diagnostic
   that Batch saves for each file after Predict)
 - `ChimeraX-MTFit/src/__init__.py` — bundle entry point, auto-installs deps
 
@@ -80,7 +80,7 @@ How a file actually transforms as it moves through the pipeline:
    clockwise. Each sort writes `*_grouping.json`, and Batch reuses one whose `method`
    is `manual`, finding the tubes by position because IDs change once sorted.
 
-8. **Intersect** (`intersect` CLI, `utils/setops.py`): compares the list with a second
+8. **Compare** (`compare` CLI, `utils/setops.py`): compares the list with a second
    one. Particles within a radius (default 40 Å) in the same tomogram count as the
    same. Intersect and Difference keep A's particles with / without one of B's close
    by; Union adds B's particles that have none of A's close by, with A's columns only

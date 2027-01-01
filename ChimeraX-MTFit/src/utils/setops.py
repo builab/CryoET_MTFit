@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 
 """
-Intersect, Union and Difference of two particle lists.
+Compare two particle lists: Intersect, Union and Difference.
 
 Two particles are the same when they are in the same tomogram and no further apart
 than a radius. A tomogram that the second list doesn't have is left unchanged. The result keeps the particles and columns of the first list (A):

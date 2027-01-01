@@ -33,7 +33,7 @@ _OUTPUT_SUFFIX = {
 
 def _suffix(params):
     """Ending of a result's file name: '_fitted', '_union', ..."""
-    if params["step"] == "intersect":
+    if params["step"] == "compare":
         return "_" + params["action"]
     return _OUTPUT_SUFFIX[params["step"]]
 
@@ -188,7 +188,7 @@ def _run_one(filepath, params, output_path, plot_path=None):
                     "--neighbor_rad", str(params["neighbor_rad"])]
     if step == "sort":
         cmd += _sort_options(params)
-    if step == "intersect":
+    if step == "compare":
         cmd += ["--second", params["second"], "--action", params["action"],
                 "--radius", str(params["radius"])]
         if params.get("pair"):
@@ -424,7 +424,7 @@ class MTFitTool(ToolInstance):
         self._step_combo.addItem("4. Predict (cilia)", userData="predict")
         self._step_combo.addItem("5. Twist (MT)",      userData="twist")
         self._step_combo.addItem("6. Sort (cilia)",    userData="sort")
-        self._step_combo.addItem("7. Intersect",       userData="intersect")
+        self._step_combo.addItem("7. Compare",         userData="compare")
         self._step_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._step_combo.currentIndexChanged.connect(self._on_step_changed)
         step_row.addWidget(self._step_combo)
@@ -511,7 +511,7 @@ class MTFitTool(ToolInstance):
         self._sort_tab = sort_tab
         tabs.addTab(sort_tab, "Sort")
 
-        # ---- Intersect / Union / Difference with a second list ----
+        # ---- Compare: intersect, union or difference with a second list ----
         inter_tab = QWidget()
         inter_form = QFormLayout(inter_tab)
         inter_form.setContentsMargins(8, 8, 8, 8)
@@ -570,7 +570,7 @@ class MTFitTool(ToolInstance):
         self._action_text.setWordWrap(True)
         inter_form.addRow(self._action_text)
         self._inter_tab = inter_tab
-        tabs.addTab(inter_tab, "Intersect")
+        tabs.addTab(inter_tab, "Compare")
         self._describe_action()
 
         # ---- Batch folders and parameters file: a tab, to keep the panel short ----
@@ -939,7 +939,7 @@ class MTFitTool(ToolInstance):
         self._refresh_picks()
         if step == "sort":
             self._tabs.setCurrentWidget(self._sort_tab)
-        elif step == "intersect":
+        elif step == "compare":
             self._tabs.setCurrentWidget(self._inter_tab)
 
         if uses_twist:
@@ -1101,7 +1101,7 @@ class MTFitTool(ToolInstance):
         self._picks_row.setVisible(used)
 
     # ------------------------------------------------------------------
-    # Second list (Intersect)
+    # Second list (Compare)
     # ------------------------------------------------------------------
 
     def _action(self):
@@ -1958,11 +1958,11 @@ class MTFitTool(ToolInstance):
             return
 
         second = self._second_combo.currentData()
-        if self._step_combo.currentData() == "intersect" and second is None:
+        if self._step_combo.currentData() == "compare" and second is None:
             self._tabs.setCurrentWidget(self._inter_tab)
             self._show_status("choose the second list")
             self.session.logger.error(
-                "MTFit: Intersect compares two lists. Choose the second one under "
+                "MTFit: Compare needs two lists. Choose the second one under "
                 "'Second list', or use Browse… to find the file.")
             return
 
@@ -2003,7 +2003,7 @@ class MTFitTool(ToolInstance):
                 picks_star = os.path.join(tempfile.mkdtemp(prefix="mtfit_"), "original_picks.star")
                 run(self.session, f'save "{picks_star}" partlist {picks}')
             params["template"] = picks_star or picks
-            if step == "intersect":
+            if step == "compare":
                 if second.startswith('#'):
                     second_star = os.path.join(tempfile.mkdtemp(prefix="mtfit_"),
                                                self._get_model_by_id(second).name)
@@ -2063,7 +2063,7 @@ class MTFitTool(ToolInstance):
                 if step == "sort":
                     result.update(_sort_result(files[_GROUPING]))
                     self._show_status(result["note"])
-                if step == "intersect":
+                if step == "compare":
                     result.update(_intersect_result(stderr))
                     self._show_status(result["note"])
         except Exception as e:
@@ -2109,12 +2109,12 @@ class MTFitTool(ToolInstance):
                     f"{len(missing)} file(s): {', '.join(missing[:5])}"
                     f"{', …' if len(missing) > 5 else ''}")
         second_files = {}
-        if params["step"] == "intersect":
+        if params["step"] == "compare":
             second_set = params["second_set"]
             if not second_set or not os.path.exists(second_set):
                 self._tabs.setCurrentWidget(self._inter_tab)
                 self.session.logger.error(
-                    "MTFit: set 'Second set' in the Intersect tab to a folder or a combined file.")
+                    "MTFit: set 'Second set' in the Compare tab to a folder or a combined file.")
                 return
             from .utils.setops import tomogram_key
             if os.path.isdir(second_set):
@@ -2203,14 +2203,14 @@ class MTFitTool(ToolInstance):
             if step == "predict" and picks is None:
                 returncode = 1
                 stderr = f"Original picks not found: {_original_stem(filepath)}.star"
-            elif step == "intersect" and not (second_files or {}).get(filepath):
+            elif step == "compare" and not (second_files or {}).get(filepath):
                 # Written unchanged and marked, so a missing second list is noticed
                 try:
                     shutil.copyfile(filepath, output_path)
                     returncode, stderr = 0, "[intersect] No matching tomogram in the second set: unchanged"
                 except OSError as e:
                     returncode, stderr = 1, str(e)
-            elif step == "intersect":
+            elif step == "compare":
                 returncode, stderr = _run_one(
                     filepath, dict(params, second=second_files[filepath]), output_path)
             else:
@@ -2231,7 +2231,7 @@ class MTFitTool(ToolInstance):
                 low   = (isinstance(in_count, int) and in_count > 0
                          and out_p / in_count < 0.3)
                 prob  = (stats["tubes"] == 0 or low)
-                if step == "intersect":
+                if step == "compare":
                     prob, note = False, ""  # fewer particles is what it is for
                 elif stats["tubes"] == 0:
                     note = "No tubes found"
@@ -2250,7 +2250,7 @@ class MTFitTool(ToolInstance):
                               in_particles=in_count, note=note, files=files, **stats)
                 if step == "sort":
                     result.update(_sort_result(files[_GROUPING]))
-                if step == "intersect":
+                if step == "compare":
                     result.update(_intersect_result(stderr))
 
             self._result_queue.put(result)
