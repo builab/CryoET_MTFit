@@ -1861,7 +1861,6 @@ class MTFitTool(ToolInstance):
 
     def _apply_params(self, p):
         step = p.get("step", "pipeline")
-        step = {"intersect": "compare"}.get(step, step)  # its earlier name
         idx = next((i for i in range(self._step_combo.count())
                     if self._step_combo.itemData(i) == step), 0)
         self._step_combo.setCurrentIndex(idx)
