@@ -30,6 +30,22 @@ _OUTPUT_SUFFIX = {
     "sort":        "_sorted",
 }
 
+
+def _suffix(params):
+    """Ending of a result's file name: '_fitted', '_union', ..."""
+    if params["step"] == "intersect":
+        return "_" + params["action"]
+    return _OUTPUT_SUFFIX[params["step"]]
+
+
+def _intersect_result(stderr):
+    """Status fields for the results table, from what 'intersect' printed."""
+    lines = [l for l in stderr.splitlines() if l.startswith("[intersect] ")]
+    note = lines[-1][len("[intersect] "):] if lines else ""
+    if note.startswith("No matching"):
+        return dict(status="problematic", label="⚠ No match", note=note)
+    return dict(status="good", note=note)
+
 _JOINED_SUFFIX = "_joined"
 _ACTIONS_COL = 6  # results table: checkbox, File, Status, Part, Tubes, Psi, Actions
 _GROUPING, _CROSS_SECTION = "_grouping.json", "_cross_section.png"  # files made by Sort
@@ -172,6 +188,11 @@ def _run_one(filepath, params, output_path, plot_path=None):
                     "--neighbor_rad", str(params["neighbor_rad"])]
     if step == "sort":
         cmd += _sort_options(params)
+    if step == "intersect":
+        cmd += ["--second", params["second"], "--action", params["action"],
+                "--radius", str(params["radius"])]
+        if params.get("pair"):
+            cmd.append("--pair")
     if step == "pipeline_mt":
         # Starts from the raw picks, so the input file itself says which way
         # the tubes point -- no separate template field needed here.
@@ -343,7 +364,7 @@ class MTFitTool(ToolInstance):
             QComboBox, QFormLayout, QSizePolicy, QGroupBox,
             QLineEdit, QTableWidget, QTableWidgetItem,
             QAbstractItemView, QHeaderView, QFileDialog, QCheckBox,
-            QToolButton,
+            QToolButton, QMenu, QButtonGroup,
         )
         from Qt.QtCore import Qt, QTimer
 
@@ -359,6 +380,8 @@ class MTFitTool(ToolInstance):
         self._model_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._model_combo.currentIndexChanged.connect(self._refresh_join_tubes)
         self._model_combo.currentIndexChanged.connect(self._refresh_picks)
+        self._model_combo.currentIndexChanged.connect(
+            lambda *_: self._refresh_second() if hasattr(self, '_second_combo') else None)
         model_row.addWidget(self._model_combo)
         refresh_btn = QPushButton("↻")
         refresh_btn.setFixedWidth(28)
@@ -395,12 +418,13 @@ class MTFitTool(ToolInstance):
         self._step_combo = QComboBox()
         self._step_combo.addItem("Full pipeline, cilia (Fit → Clean → Connect → Predict)", userData="pipeline")
         self._step_combo.addItem("Full pipeline, MT (Fit → Clean → Connect → Twist)", userData="pipeline_mt")
-        self._step_combo.addItem("1. Fit only",                userData="fit")
-        self._step_combo.addItem("2. Clean only",              userData="clean")
-        self._step_combo.addItem("3. Connect only",            userData="connect")
-        self._step_combo.addItem("4. Predict only (cilia)",    userData="predict")
-        self._step_combo.addItem("5. Twist only (MT)",         userData="twist")
-        self._step_combo.addItem("6. Sort only (cilia)",       userData="sort")
+        self._step_combo.addItem("1. Fit",             userData="fit")
+        self._step_combo.addItem("2. Clean",           userData="clean")
+        self._step_combo.addItem("3. Connect",         userData="connect")
+        self._step_combo.addItem("4. Predict (cilia)", userData="predict")
+        self._step_combo.addItem("5. Twist (MT)",      userData="twist")
+        self._step_combo.addItem("6. Sort (cilia)",    userData="sort")
+        self._step_combo.addItem("7. Intersect",       userData="intersect")
         self._step_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._step_combo.currentIndexChanged.connect(self._on_step_changed)
         step_row.addWidget(self._step_combo)
@@ -487,6 +511,68 @@ class MTFitTool(ToolInstance):
         self._sort_tab = sort_tab
         tabs.addTab(sort_tab, "Sort")
 
+        # ---- Intersect / Union / Difference with a second list ----
+        inter_tab = QWidget()
+        inter_form = QFormLayout(inter_tab)
+        inter_form.setContentsMargins(8, 8, 8, 8)
+        second_row = QHBoxLayout()
+        self._second_combo = QComboBox()
+        self._second_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._second_combo.setToolTip(
+            "The list to compare the particle list above with, for Run: an open list,\n"
+            "or a file found with Browse…")
+        self._browsed_second = []
+        browse_second_btn = QToolButton()
+        browse_second_btn.setText("Browse…")
+        browse_second_btn.clicked.connect(self._browse_second)
+        second_row.addWidget(self._second_combo)
+        second_row.addWidget(browse_second_btn)
+        inter_form.addRow("Second list:", second_row)
+
+        set_row = QHBoxLayout()
+        self._second_set_edit = QLineEdit()
+        self._second_set_edit.setPlaceholderText("Folder or one combined file (For Batch)")
+        self._second_set_edit.setToolTip(
+            "For Run Batch. A folder: each file is paired with the file of the same\n"
+            "tomogram in it. One combined file: each file uses its own tomogram's particles.\n"
+            "Tomograms are matched by name, ignoring endings like _14.00Apx.")
+        browse_set_btn = QToolButton()
+        browse_set_btn.setText("Browse…")
+        browse_set_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        browse_set_menu = QMenu(browse_set_btn)
+        browse_set_menu.addAction("Folder…", self._browse_second_folder)
+        browse_set_menu.addAction("Combined File…", self._browse_second_file)
+        browse_set_btn.setMenu(browse_set_menu)
+        set_row.addWidget(self._second_set_edit)
+        set_row.addWidget(browse_set_btn)
+        inter_form.addRow("Second set:", set_row)
+
+        action_row = QHBoxLayout()
+        action_row.setSpacing(0)
+        self._action_group = QButtonGroup(inter_tab)
+        self._action_group.setExclusive(True)
+        for action in ("Intersect", "Union", "Difference"):
+            button = QPushButton(action)
+            button.setCheckable(True)
+            self._action_group.addButton(button)
+            action_row.addWidget(button)
+            button.setProperty("action", action.lower())
+        self._action_group.buttons()[0].setChecked(True)
+        self._action_group.buttonToggled.connect(self._describe_action)
+        action_row.addStretch()
+        inter_form.addRow("Action:", action_row)
+
+        self._inter_radius = self._float_spin(1.0, 10000.0, 40.0, 1)
+        self._inter_radius.valueChanged.connect(self._describe_action)
+        self._inter_radius.setToolTip("Particles of the two lists this close count as the same")
+        inter_form.addRow("Radius (Å):", self._inter_radius)
+        self._action_text = QLabel("")
+        self._action_text.setWordWrap(True)
+        inter_form.addRow(self._action_text)
+        self._inter_tab = inter_tab
+        tabs.addTab(inter_tab, "Intersect")
+        self._describe_action()
+
         # ---- Batch folders and parameters file: a tab, to keep the panel short ----
         batch_tab = QWidget()
         batch_form = QFormLayout(batch_tab)
@@ -543,7 +629,7 @@ class MTFitTool(ToolInstance):
         out_row.addWidget(self._output_folder_edit)
         out_row.addWidget(browse_out_btn)
         batch_form.addRow("Output folder:", out_row)
-        tabs.addTab(batch_tab, "Batch / Files")
+        tabs.addTab(batch_tab, "Batch")
 
         # Take only the height the fields need
         tabs.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
@@ -842,7 +928,7 @@ class MTFitTool(ToolInstance):
         self._edit_timer.start()  # a list of the results table may have been closed
 
     def _on_step_changed(self):
-        """Twist angle only ever reaches the CLI when Step is 'Twist only' or
+        """Twist angle only ever reaches the CLI when Step is '5. Twist (MT)' or
         'Full pipeline, MT' -- the cilia pipeline and other steps never run a
         twist stage. Disable the field otherwise so it can't look like it's
         being applied when it silently isn't."""
@@ -853,6 +939,8 @@ class MTFitTool(ToolInstance):
         self._refresh_picks()
         if step == "sort":
             self._tabs.setCurrentWidget(self._sort_tab)
+        elif step == "intersect":
+            self._tabs.setCurrentWidget(self._inter_tab)
 
         if uses_twist:
             self._twist_angle.setToolTip(
@@ -863,7 +951,7 @@ class MTFitTool(ToolInstance):
             )
         else:
             self._twist_angle.setToolTip(
-                "Only applied when Step is 'Twist only (MT)' or 'Full pipeline, "
+                "Only applied when Step is '5. Twist (MT)' or 'Full pipeline, "
                 "MT' -- other steps never run a twist stage, so this value is "
                 "ignored while a different step is selected."
             )
@@ -926,6 +1014,7 @@ class MTFitTool(ToolInstance):
         self._model_combo.blockSignals(False)
 
         self._refresh_picks()
+        self._refresh_second()
 
         # Opening or closing an unrelated model must not discard the tubes picked so far
         if self._get_selected_model() is not self._join_model or not self._join_tube_to_pids:
@@ -1010,6 +1099,67 @@ class MTFitTool(ToolInstance):
                 self._picks_combo.setCurrentIndex(max(0, self._picks_combo.findData(picks)))
         self._picks_combo.blockSignals(False)
         self._picks_row.setVisible(used)
+
+    # ------------------------------------------------------------------
+    # Second list (Intersect)
+    # ------------------------------------------------------------------
+
+    def _action(self):
+        return self._action_group.checkedButton().property("action")
+
+    def _describe_action(self, *_):
+        radius = f"{self._inter_radius.value():g} Å"
+        self._action_text.setText({
+            "intersect": f"Keeps particles of the list above that have a particle of the "
+                         f"second list within {radius}.",
+            "union": f"Keeps all particles of the list above, and adds those of the second "
+                     f"list that have none of them within {radius}.",
+            "difference": f"Keeps particles of the list above that have no particle of the "
+                          f"second list within {radius}.",
+        }[self._action()])
+
+    def _refresh_second(self, *_):
+        """Rebuild the Second list menu, keeping the current choice if it is still there."""
+        previous = self._second_combo.currentData()
+        model = self._get_selected_model()
+        self._second_combo.blockSignals(True)
+        self._second_combo.clear()
+        self._second_combo.addItem("Select the second list…", userData=None)
+        for m in self.session.models:
+            if m is not model and getattr(m, 'name', '').endswith('.star'):
+                id_str = self._model_id_string(m)
+                self._second_combo.addItem(f"{id_str} — {m.name}", userData=id_str)
+        for path in self._browsed_second:
+            self._second_combo.addItem(os.path.basename(path), userData=path)
+        if previous is not None:
+            self._second_combo.setCurrentIndex(max(0, self._second_combo.findData(previous)))
+        self._second_combo.blockSignals(False)
+
+    def _browse_second(self):
+        from Qt.QtWidgets import QFileDialog
+        path, _ = QFileDialog.getOpenFileName(
+            None, "Select the second list", "", "STAR files (*.star)")
+        if not path:
+            return
+        if path not in self._browsed_second:
+            self._browsed_second.append(path)
+        self._refresh_second()
+        self._second_combo.setCurrentIndex(self._second_combo.findData(path))
+
+    def _browse_second_folder(self):
+        from Qt.QtWidgets import QFileDialog
+        folder = QFileDialog.getExistingDirectory(
+            None, "Folder with the second lists", self._second_set_edit.text().strip())
+        if folder:
+            self._second_set_edit.setText(folder)
+
+    def _browse_second_file(self):
+        from Qt.QtWidgets import QFileDialog
+        path, _ = QFileDialog.getOpenFileName(
+            None, "Combined second list", self._second_set_edit.text().strip(),
+            "STAR files (*.star)")
+        if path:
+            self._second_set_edit.setText(path)
 
     def _on_picks_chosen(self, *_):
         self._remember_picks(self._get_selected_model(), self._picks_combo.currentData())
@@ -1704,6 +1854,9 @@ class MTFitTool(ToolInstance):
             rot_window       = self._rot_window.value(),
             n_cilia          = self._n_cilia.currentData(),
             keep_stray       = self._keep_stray.isChecked(),
+            action           = self._action(),
+            radius           = self._inter_radius.value(),
+            second_set       = self._second_set_edit.text().strip(),
         )
 
     def _apply_params(self, p):
@@ -1726,6 +1879,10 @@ class MTFitTool(ToolInstance):
         self._rot_window.setValue(p.get("rot_window", 31))
         self._n_cilia.setCurrentIndex(max(0, self._n_cilia.findData(p.get("n_cilia", 0))))
         self._keep_stray.setChecked(bool(p.get("keep_stray", True)))
+        for button in self._action_group.buttons():
+            button.setChecked(button.property("action") == p.get("action", "intersect"))
+        self._inter_radius.setValue(p.get("radius", 40.0))
+        self._second_set_edit.setText(p.get("second_set", ""))
 
     def _auto_save_json(self):
         """Save params to the path in the JSON field, or default path if empty."""
@@ -1800,6 +1957,15 @@ class MTFitTool(ToolInstance):
                 "Choose them under 'Original picks', or use Browse… to find the file.")
             return
 
+        second = self._second_combo.currentData()
+        if self._step_combo.currentData() == "intersect" and second is None:
+            self._tabs.setCurrentWidget(self._inter_tab)
+            self._show_status("choose the second list")
+            self.session.logger.error(
+                "MTFit: Intersect compares two lists. Choose the second one under "
+                "'Second list', or use Browse… to find the file.")
+            return
+
         self._auto_save_json()
         self._show_status("running…")
         self._run_btn.setEnabled(False)
@@ -1829,7 +1995,7 @@ class MTFitTool(ToolInstance):
 
         result = None
         result_model = None
-        picks_star = None
+        picks_star = second_star = None
         try:
             run(self.session, f'save "{tmp_star}" partlist {model_id}')
             if picks is not None and picks.startswith('#'):
@@ -1837,8 +2003,17 @@ class MTFitTool(ToolInstance):
                 picks_star = os.path.join(tempfile.mkdtemp(prefix="mtfit_"), "original_picks.star")
                 run(self.session, f'save "{picks_star}" partlist {picks}')
             params["template"] = picks_star or picks
+            if step == "intersect":
+                if second.startswith('#'):
+                    second_star = os.path.join(tempfile.mkdtemp(prefix="mtfit_"),
+                                               self._get_model_by_id(second).name)
+                    run(self.session, f'save "{second_star}" partlist {second}')
+                    params["second"] = second_star
+                else:
+                    params["second"] = second
+                params["pair"] = True  # the user chose these two lists to go together
 
-            suffix   = _OUTPUT_SUFFIX[step]
+            suffix   = _suffix(params)
             base     = os.path.splitext(tmp_name)[0]
             out_dir  = self._output_folder_edit.text().strip() or tmp_dir
             os.makedirs(out_dir, exist_ok=True)
@@ -1888,6 +2063,9 @@ class MTFitTool(ToolInstance):
                 if step == "sort":
                     result.update(_sort_result(files[_GROUPING]))
                     self._show_status(result["note"])
+                if step == "intersect":
+                    result.update(_intersect_result(stderr))
+                    self._show_status(result["note"])
         except Exception as e:
             self._show_status("error — see Log")
             self.session.logger.error(f"MTFit: unexpected error in '{step}': {e}")
@@ -1895,7 +2073,7 @@ class MTFitTool(ToolInstance):
                           in_particles="?", note=str(e),
                           particles=0, tubes=0, parts_per_tube="", mean_psi="", mean_tilt="")
         finally:
-            for path in (tmp_star, picks_star):
+            for path in (tmp_star, picks_star, second_star):
                 try:
                     os.remove(path)
                 except Exception:
@@ -1930,6 +2108,27 @@ class MTFitTool(ToolInstance):
                     f"MTFit: no original picks found in {picks_folder} for "
                     f"{len(missing)} file(s): {', '.join(missing[:5])}"
                     f"{', …' if len(missing) > 5 else ''}")
+        second_files = {}
+        if params["step"] == "intersect":
+            second_set = params["second_set"]
+            if not second_set or not os.path.exists(second_set):
+                self._tabs.setCurrentWidget(self._inter_tab)
+                self.session.logger.error(
+                    "MTFit: set 'Second set' in the Intersect tab to a folder or a combined file.")
+                return
+            from .utils.setops import tomogram_key
+            if os.path.isdir(second_set):
+                by_tomogram = {}
+                for name in sorted(os.listdir(second_set)):
+                    path = os.path.join(second_set, name)
+                    if name.endswith(".star") and os.path.isfile(path):
+                        by_tomogram.setdefault(tomogram_key(name), path)
+                second_files = {f: by_tomogram.get(tomogram_key(f)) for f in star_files}
+            else:
+                second_files = {f: second_set for f in star_files}
+            # Second lists kept in the batch folder are not input
+            used = {os.path.abspath(p) for p in second_files.values() if p}
+            star_files = [f for f in star_files if os.path.abspath(f) not in used]
         if not star_files:
             self.session.logger.error(f"No .star files to process in: {folder}")
             return
@@ -1952,7 +2151,7 @@ class MTFitTool(ToolInstance):
             self._table.setItem(i, 0, QTableWidgetItem(""))
             self._table.setItem(i, 1, QTableWidgetItem(os.path.basename(path)))
             self._table.setItem(i, 2, QTableWidgetItem("⏳ Pending"))
-            for col in range(3, 9):
+            for col in range(3, _ACTIONS_COL):
                 self._table.setItem(i, col, QTableWidgetItem(""))
             self._results.append({"status": "pending", "path": path})
 
@@ -1963,14 +2162,14 @@ class MTFitTool(ToolInstance):
         os.makedirs(out_dir, exist_ok=True)
         threading.Thread(
             target=self._batch_worker,
-            args=(star_files, params, out_dir, picks_files),
+            args=(star_files, params, out_dir, picks_files, second_files),
             daemon=True,
         ).start()
 
-    def _batch_worker(self, files, params, out_dir, picks_files):
+    def _batch_worker(self, files, params, out_dir, picks_files, second_files=None):
         for i, filepath in enumerate(files):
             step   = params["step"]
-            suffix = _OUTPUT_SUFFIX[step]
+            suffix = _suffix(params)
             base   = os.path.splitext(os.path.basename(filepath))[0]
             output_path = os.path.join(out_dir, f"{base}{suffix}.star")
             plot_path = None
@@ -2004,6 +2203,16 @@ class MTFitTool(ToolInstance):
             if step == "predict" and picks is None:
                 returncode = 1
                 stderr = f"Original picks not found: {_original_stem(filepath)}.star"
+            elif step == "intersect" and not (second_files or {}).get(filepath):
+                # Written unchanged and marked, so a missing second list is noticed
+                try:
+                    shutil.copyfile(filepath, output_path)
+                    returncode, stderr = 0, "[intersect] No matching tomogram in the second set: unchanged"
+                except OSError as e:
+                    returncode, stderr = 1, str(e)
+            elif step == "intersect":
+                returncode, stderr = _run_one(
+                    filepath, dict(params, second=second_files[filepath]), output_path)
             else:
                 returncode, stderr = _run_one(
                     filepath, dict(params, template=picks), output_path, plot_path)
@@ -2022,7 +2231,9 @@ class MTFitTool(ToolInstance):
                 low   = (isinstance(in_count, int) and in_count > 0
                          and out_p / in_count < 0.3)
                 prob  = (stats["tubes"] == 0 or low)
-                if stats["tubes"] == 0:
+                if step == "intersect":
+                    prob, note = False, ""  # fewer particles is what it is for
+                elif stats["tubes"] == 0:
                     note = "No tubes found"
                 elif low:
                     pct  = int(100 * out_p / in_count)
@@ -2039,6 +2250,8 @@ class MTFitTool(ToolInstance):
                               in_particles=in_count, note=note, files=files, **stats)
                 if step == "sort":
                     result.update(_sort_result(files[_GROUPING]))
+                if step == "intersect":
+                    result.update(_intersect_result(stderr))
 
             self._result_queue.put(result)
 

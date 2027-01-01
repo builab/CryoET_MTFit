@@ -239,6 +239,22 @@ def add_join_arguments(parser: argparse.ArgumentParser) -> None:
                        help='Resampling step size in Angstroms (default: 82.0)')
 
 
+def add_intersect_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add intersect-specific arguments."""
+    parser.add_argument('--second', required=True, metavar='STAR',
+                       help='Second particle list. May hold many tomograms: only those of '
+                            'the input are used')
+    parser.add_argument('--action', choices=['intersect', 'union', 'difference'],
+                       default='intersect',
+                       help='intersect: input particles with a second-list particle within the '
+                            'radius; union: all input particles plus second-list particles '
+                            'with none; difference: input particles with none (default: intersect)')
+    parser.add_argument('--radius', type=float, default=40.0,
+                       help='Particles this close (Angstrom) count as the same (default: 40)')
+    parser.add_argument('--pair', action='store_true',
+                       help='If each list has one tomogram, compare them even if their names differ')
+
+
 def add_sort_arguments(parser: argparse.ArgumentParser) -> None:
     """Add sort-specific arguments."""
     parser.add_argument('--n_cilia', type=int, default=None,
@@ -676,6 +692,31 @@ def cmd_sort(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def cmd_intersect(args: argparse.Namespace) -> None:
+    """Execute intersect subcommand: intersect, union or difference with a second list."""
+    output_file = args.output or f"{os.path.splitext(args.input)[0]}_{args.action}.star"
+    try:
+        from utils.setops import describe, set_operation
+        df_a = read_star(args.input)
+        df_b = read_star(args.second)
+        result, summary = set_operation(
+            df_a, df_b, args.action, args.radius, args.angpix,
+            name_a=args.input, name_b=args.second, pair=args.pair)
+        note = describe(summary)
+        # On stderr, where the panel reads it for the results table
+        print(f"[intersect] {note}", file=sys.stderr)
+        if result.empty:
+            print_error(f"No particles left: {note}")
+            sys.exit(1)
+        # B's tubes follow A's, so the tube IDs are kept as they are
+        save_output_or_exit(result, output_file, renumber=False)
+    except SystemExit:
+        raise
+    except Exception as e:
+        print_error(f"{e}")
+        sys.exit(1)
+
+
 def cmd_pipeline(args: argparse.Namespace) -> None:
     """Execute full pipeline."""
     output_file = args.output or f"{os.path.splitext(args.input)[0]}_processed.star"
@@ -864,6 +905,13 @@ Examples:
     add_common_arguments(join_parser)
     add_join_arguments(join_parser)
     join_parser.set_defaults(func=cmd_join)
+
+    # INTERSECT subcommand
+    intersect_parser = subparsers.add_parser(
+        'intersect', help='Intersect, union or difference with a second particle list')
+    add_common_arguments(intersect_parser)
+    add_intersect_arguments(intersect_parser)
+    intersect_parser.set_defaults(func=cmd_intersect)
 
     # SORT subcommand
     sort_parser = subparsers.add_parser('sort', help='Group cilia and sort doublet order')

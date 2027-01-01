@@ -22,7 +22,7 @@ Code layout:
 - `ChimeraX-MTFit/src/tool.py` — the GUI (ToolInstance, Qt panel)
 - `ChimeraX-MTFit/src/mt_fit.py` — CLI entry point, one subcommand per step
 - `ChimeraX-MTFit/src/utils/` — core logic (`fit.py`, `clean.py`, `connect.py`,
-  `predict.py`, `sort.py`, `io.py`, and `plot.py` for the `*_angles.png` diagnostic
+  `predict.py`, `sort.py`, `setops.py` (Intersect), `io.py`, and `plot.py` for the `*_angles.png` diagnostic
   that Batch saves for each file after Predict)
 - `ChimeraX-MTFit/src/__init__.py` — bundle entry point, auto-installs deps
 
@@ -79,6 +79,15 @@ How a file actually transforms as it moves through the pipeline:
    (`*_cross_section.png`) is a true view; don't mirror it, or the numbers stop being
    clockwise. Each sort writes `*_grouping.json`, and Batch reuses one whose `method`
    is `manual`, finding the tubes by position because IDs change once sorted.
+
+8. **Intersect** (`intersect` CLI, `utils/setops.py`): compares the list with a second
+   one. Particles within a radius (default 40 Å) in the same tomogram count as the
+   same. Intersect and Difference keep A's particles with / without one of B's close
+   by; Union adds B's particles that have none of A's close by, with A's columns only
+   and B's tubes numbered after A's (no renumbering by size). Tomograms are matched by
+   name without endings like `_14.00Apx`, since raw picks use `rlnMicrographName`
+   with the pixel size and MTFit writes `rlnTomoName` without it. A tomogram missing
+   from B is left unchanged and reported, never dropped.
 
 The GUI's Manual Tube Join and the `join` CLI subcommand operate directly on
 this same model: merging two `rlnHelicalTubeID` groups and re-running Fit's
