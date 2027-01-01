@@ -80,7 +80,7 @@ How a file actually transforms as it moves through the pipeline:
    clockwise. Each sort writes `*_grouping.json`, and Batch reuses one whose `method`
    is `manual`, finding the tubes by position because IDs change once sorted.
 
-8. **Compare** (`compare` CLI, also called `intersect`, `utils/setops.py`): compares the list with a second
+8. **Compare** (`compare` CLI, `utils/setops.py`): compares the list with a second
    one. Particles within a radius (default 40 Å) in the same tomogram count as the
    same. Intersect and Difference keep A's particles with / without one of B's close
    by; Union adds B's particles that have none of A's close by, with A's columns only

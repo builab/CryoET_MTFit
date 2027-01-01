@@ -906,9 +906,9 @@ Examples:
     add_join_arguments(join_parser)
     join_parser.set_defaults(func=cmd_join)
 
-    # COMPARE subcommand ('intersect' is its earlier name)
+    # COMPARE subcommand
     compare_parser = subparsers.add_parser(
-        'compare', aliases=['intersect'],
+        'compare',
         help='Intersect, union or difference with a second particle list')
     add_common_arguments(compare_parser)
     add_compare_arguments(compare_parser)
