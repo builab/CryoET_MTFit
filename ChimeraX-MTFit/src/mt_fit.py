@@ -239,7 +239,7 @@ def add_join_arguments(parser: argparse.ArgumentParser) -> None:
                        help='Resampling step size in Angstroms (default: 82.0)')
 
 
-def add_intersect_arguments(parser: argparse.ArgumentParser) -> None:
+def add_compare_arguments(parser: argparse.ArgumentParser) -> None:
     """Add intersect-specific arguments."""
     parser.add_argument('--second', required=True, metavar='STAR',
                        help='Second particle list. May hold many tomograms: only those of '
@@ -692,8 +692,8 @@ def cmd_sort(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
-def cmd_intersect(args: argparse.Namespace) -> None:
-    """Execute intersect subcommand: intersect, union or difference with a second list."""
+def cmd_compare(args: argparse.Namespace) -> None:
+    """Execute compare subcommand: intersect, union or difference with a second list."""
     output_file = args.output or f"{os.path.splitext(args.input)[0]}_{args.action}.star"
     try:
         from utils.setops import describe, set_operation
@@ -906,12 +906,13 @@ Examples:
     add_join_arguments(join_parser)
     join_parser.set_defaults(func=cmd_join)
 
-    # INTERSECT subcommand
-    intersect_parser = subparsers.add_parser(
-        'intersect', help='Intersect, union or difference with a second particle list')
-    add_common_arguments(intersect_parser)
-    add_intersect_arguments(intersect_parser)
-    intersect_parser.set_defaults(func=cmd_intersect)
+    # COMPARE subcommand ('intersect' is its earlier name)
+    compare_parser = subparsers.add_parser(
+        'compare', aliases=['intersect'],
+        help='Intersect, union or difference with a second particle list')
+    add_common_arguments(compare_parser)
+    add_compare_arguments(compare_parser)
+    compare_parser.set_defaults(func=cmd_compare)
 
     # SORT subcommand
     sort_parser = subparsers.add_parser('sort', help='Group cilia and sort doublet order')
